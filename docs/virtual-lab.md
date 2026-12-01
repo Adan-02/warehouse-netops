@@ -104,7 +104,7 @@ python 'D:\CodeHomework\warehouse-netops\virtualization\check_wan.py' --output '
 
 该入口拒绝覆盖已有目标路由，仅临时增加 ActiveStore `192.168.30.10/32 via 192.168.200.50`，绑定源地址 `.200.254` 探测三个指定端口，最后按自身完整身份删除并复核。权限不足返回 `needs_admin`，不提升权限，也不形成拒绝结论。
 
-讲解流程见 [5–8 分钟演示手册](demo-runbook.md)。
+讲解流程见 [5–8 分钟演示手册](demo-runbook.md)。试用 IoT 上报规则时，按[远程变更演练](firewall-trial.md)分别观察配置回退和采样恢复。
 
 ## 维护现有环境
 

@@ -24,13 +24,18 @@ jobs:
         working-directory: server
       - run: python -m unittest discover -s tools/tests -v
       - run: python -m unittest discover -s ops/tests -v
+      - name: Firewall trial operator and restricted SSH installer
+        run: sudo env PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest virtualization.test_firewall_trial virtualization.test_install_firewall_trial -v
       - name: Interactive console and graceful shutdown regressions
         run: |
           python -m unittest discover -s virtualization -p test_console.py -v
           python -m unittest discover -s virtualization -p test_control.py -v
       - run: docker build -t warehouse-ci server
       - name: Router transaction fault tests
-        run: docker run --rm --network none --user 0:0 --mount type=bind,source="$PWD/router",target=/work/router,readonly -e WAREHOUSE_DISPOSABLE_CONTAINER=1 --entrypoint python warehouse-ci /work/router/tests/test_virtual_router.py -v
+        run: |
+          for suite in test_virtual_router.py test_firewall_trial.py; do
+            docker run --rm --network none --user 0:0 --mount type=bind,source="$PWD/router",target=/work/router,readonly -e WAREHOUSE_DISPOSABLE_CONTAINER=1 --entrypoint python warehouse-ci "/work/router/tests/$suite" -v
+          done
       - name: Cloud generator and transaction tests
         run: docker run --rm --network none --user 0:0 --mount type=bind,source="$PWD/virtualization",target=/work/virtualization,readonly -e WAREHOUSE_DISPOSABLE_CONTAINER=1 --entrypoint python warehouse-ci /work/virtualization/test_guangzhou_peer.py -v
       - name: Software integration
