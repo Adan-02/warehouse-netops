@@ -93,6 +93,8 @@ class ImportAndHelpTests(unittest.TestCase):
         self.assertEqual(result.stdout, '')
 
     def test_operator_help_exits_before_config_or_runtime_activity(self):
+        # Redirected help on Windows may use the system code page instead of UTF-8.
+        env = dict(self.environment(), PYTHONIOENCODING='cp1252')
         scripts = ('prepare_router', 'prepare_guests', 'prepare_disks', 'bootstrap_router',
                    'deploy_service', 'provision_guests', 'switch_to_isolated', 'control',
                    'collect_status', 'cloud_connection', 'inspect_local', 'diagnose_serial',
@@ -100,7 +102,7 @@ class ImportAndHelpTests(unittest.TestCase):
                    'apply_virtual_router', 'download_images', 'install_observers')
         for name in scripts:
             with self.subTest(script=name):
-                result = subprocess.run([sys.executable, 'virtualization/'+name+'.py', '--help'], cwd=ROOT, env=self.environment(), capture_output=True, text=True, timeout=20)
+                result = subprocess.run([sys.executable, 'virtualization/'+name+'.py', '--help'], cwd=ROOT, env=env, capture_output=True, text=True, encoding='cp1252', timeout=20)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('usage:', result.stdout.lower())
                 self.assertNotIn('starting', result.stdout.lower())

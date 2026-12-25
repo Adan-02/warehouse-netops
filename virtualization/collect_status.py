@@ -164,7 +164,7 @@ def collect():
 def main(argv=None):
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--history', action='store_true', help='汇总本地历史验收报告')
+    parser.add_argument('--history', action='store_true', help='Summarize local acceptance reports')
     if parser.parse_args(argv).history:
         acceptance = history()
         print(json.dumps(acceptance, ensure_ascii=False, indent=2))
