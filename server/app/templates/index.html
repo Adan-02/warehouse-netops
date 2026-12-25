@@ -3,378 +3,174 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>仓库温湿度监测</title>
-  <style>
-    :root { color-scheme:light; --ink:#152822; --muted:#607269; --line:#d8e1db; --green:#17634c; --paper:#f3f6f2; --red:#ab3c2c; --amber:#9a5e12; }
-    * { box-sizing:border-box; }
-    body { margin:0; background:var(--paper); color:var(--ink); font:15px/1.6 Inter,"Microsoft YaHei",system-ui,sans-serif; }
-    header { padding:22px max(24px,calc((100% - 1100px)/2)); background:#173d30; color:#fff; display:flex; align-items:center; justify-content:space-between; gap:16px; }
-    h1 { font-size:23px; line-height:1.3; margin:0; font-weight:650; }
-    header p { margin:4px 0 0; color:#c7ddd0; font-size:13px; }
-    .live { font-size:13px; text-align:right; font-variant-numeric:tabular-nums; }
-    .live span { display:block; color:#c7ddd0; }
-    main { max-width:1148px; margin:28px auto; padding:0 24px; }
-    .demo { border:1px solid #e3b976; background:#fff4db; color:#79500c; padding:10px 14px; margin-bottom:20px; }
-    .error { padding:12px 16px; border-left:3px solid var(--red); background:#fff1ed; color:var(--red); margin-bottom:18px; }
-    .summary { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); border:1px solid var(--line); background:#fff; }
-    .metric { padding:24px; border-right:1px solid var(--line); }
-    .metric:last-child { border-right:0; }
-    .label { font-size:13px; color:var(--muted); }
-    .value { font-size:36px; line-height:1.5; font-weight:600; font-variant-numeric:tabular-nums; letter-spacing:-1.5px; white-space:nowrap; }
-    .value small { font-size:16px; letter-spacing:0; color:var(--muted); margin-left:5px; }
-    .value .missing { font-size:22px; letter-spacing:0; }
-    .state { font-size:21px; font-weight:600; padding-top:12px; }
-    .state.good { color:var(--green); }
-    .state.bad { color:var(--red); }
-    .state.warn { color:var(--amber); }
-    .detail { font-size:13px; color:var(--muted); margin-top:6px; overflow-wrap:anywhere; }
-    .charts { display:grid; grid-template-columns:1fr 1fr; gap:22px; }
-    section { min-width:0; background:#fff; border:1px solid var(--line); margin-top:22px; padding:22px 24px; }
-    h2 { font-size:16px; margin:0; font-weight:600; }
-    .section-head { display:flex; justify-content:space-between; align-items:baseline; gap:12px; margin-bottom:16px; }
-    .section-head span { font-size:12px; color:var(--muted); }
-    .plot { height:225px; position:relative; }
-    canvas { width:100%; height:225px; }
-    .empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--muted); font-size:14px; }
-    .table-wrap { overflow-x:auto; }
-    table { border-collapse:collapse; width:100%; min-width:460px; font-size:14px; font-variant-numeric:tabular-nums; }
-    th { text-align:left; font-size:12px; color:var(--muted); font-weight:500; }
-    td,th { padding:9px 10px; border-bottom:1px solid #e9eeea; }
-    td:first-child,th:first-child { padding-left:0; }
-    td:last-child,th:last-child { text-align:right; padding-right:0; }
-    tbody tr:last-child td { border:0; }
-    .foot { display:flex; flex-wrap:wrap; justify-content:space-between; color:var(--muted); font-size:12px; padding:15px 0 24px; gap:8px; }
-    .source { font-family:"IBM Plex Mono",monospace; }
-    button { font:inherit; color:var(--green); border:1px solid var(--line); background:#fff; padding:6px 13px; border-radius:4px; cursor:pointer; }
-    button:hover { background:#edf5ef; }
-    button:focus-visible { outline:3px solid #8ac3ab; outline-offset:2px; }
-    [hidden] { display:none!important; }
-    .health-grid { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); border-top:1px solid var(--line); }
-    .health-cell { padding:16px 12px 10px 0; min-width:0; }
-    .health-cell .state { font-size:17px; padding-top:7px; }
-    .health-cell .detail { font-size:11px; }
-    .toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
-    select { font:inherit; border:1px solid var(--line); padding:6px 9px; background:white; color:var(--ink); }
-    .event-active { color:var(--red); font-weight:600; }
-    .event-closed { color:var(--green); }
-    @media(max-width:850px) { .health-grid { grid-template-columns:repeat(3,minmax(0,1fr)); } }
-    @media(max-width:500px) { .health-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
-    @media(max-width:850px) {
-      .summary { grid-template-columns:1fr 1fr; }
-      .metric:nth-child(2) { border-right:0; }
-      .metric:nth-child(-n+2) { border-bottom:1px solid var(--line); }
-      .charts { grid-template-columns:1fr; gap:0; }
-    }
-    @media(max-width:650px) {
-      header { padding:20px; align-items:flex-start; }
-      h1 { font-size:20px; }
-      .live { font-size:11px; }
-      main { padding:0 16px; margin-top:20px; }
-      .metric { padding:18px; }
-      section { padding:18px 16px; }
-      .section-head { align-items:flex-start; }
-      .section-head span { max-width:140px; text-align:right; }
-      .value { font-size:32px; }
-      .state { font-size:18px; }
-    }
-  </style>
+  <title>{% if scene == 'local-demo' %}本机模拟 · {% endif %}仓库网络与环境监测</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+  <script defer src="{{ url_for('static', filename='history.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='dashboard.js') }}"></script>
 </head>
+{% set local = scene == 'local-demo' %}
+{% macro icon(name) -%}
+<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-{{ name }}"/></svg>
+{%- endmacro %}
+{% macro component(key, name, symbol, detail) -%}
+<button type="button" class="node" data-component="{{ key }}" aria-pressed="false" aria-controls="evidence">
+  {{ icon(symbol) }}
+  <span class="node-body"><b>{{ name }}</b><span class="state unknown" id="health-{{ key }}">待观测</span>
+  <small id="detail-{{ key }}">{{ detail }}</small></span>
+</button>
+{%- endmacro %}
 <body>
+<svg aria-hidden="true" width="0" height="0" class="symbols" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-warehouse" viewBox="0 0 24 24"><path d="M2 21V8l10-5 10 5v13H2Zm4 0V11h12v10M6 14h12M6 17h12"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 6v5h-5M4 18v-5h5M20 11a8 8 0 0 0-14-4M4 13a8 8 0 0 0 14 4"/></symbol>
+  <symbol id="i-temp" viewBox="0 0 24 24"><path d="M9 13V5a3 3 0 0 1 6 0v8a5 5 0 1 1-6 0ZM12 9v8m6-11h2m-2 4h2"/><circle cx="12" cy="17" r="1"/></symbol>
+  <symbol id="i-drop" viewBox="0 0 24 24"><path d="M12 2C9 6 5 10 5 14a7 7 0 0 0 14 0c0-4-4-8-7-12Zm-3 12a3 3 0 0 0 3 3"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M4 17h16l-2-3V9a6 6 0 0 0-12 0v5Zm6 3q2 2 4 0M12 3V2"/></symbol>
+  <symbol id="i-sensor" viewBox="0 0 24 24"><path d="M12 11v10M8 21h8M5 17a10 10 0 0 1 0-14m14 0a10 10 0 0 1 0 14M8 6a6 6 0 0 0 0 8m8 0a6 6 0 0 0 0-8"/><circle cx="12" cy="10" r="1.4"/></symbol>
+  <symbol id="i-broker" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.5M7 17.5h.5M12 6.5h5M12 17.5h5"/></symbol>
+  <symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c1 4 15 4 16 0V5M4 12c1 4 15 4 16 0"/></symbol>
+  <symbol id="i-net" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4" ry="10"/><path d="M2 12h20"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M4 6l8-4 8 4v5q0 7-8 11-8-4-8-11ZM9 12l2 2 4-5"/></symbol>
+  <symbol id="i-screen" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8m-4 0v-4"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+</svg>
 <header>
-  <div><h1>仓库网络与环境监测</h1><p>网络路径、采集链路与温湿度记录</p></div>
-  <div class="live">每 2 秒更新<span id="updated">正在读取状态</span></div>
+  <div class="wrap masthead">
+    <div class="brand">{{ icon('warehouse') }}<h1>仓库网络与环境监测</h1></div>
+    {% if demo_mode %}<span class="scene" id="demo">{{ '本机模拟' if local else '模拟采集' }}</span>{% endif %}
+    <div class="live"><span id="updated">正在读取状态</span><button id="refresh" type="button" aria-label="立即刷新">{{ icon('refresh') }}<span>刷新</span></button></div>
+  </div>
 </header>
-<main>
-  {% if demo_mode %}<div class="demo">模拟演示模式 · 当前数据由软件发布器生成，实际传感器验收请切换至实物模式。</div>{% endif %}
-  <div class="error" id="http-error" role="alert" hidden>看板接口暂时不可达。正在重试，以下为上次成功读取的数据。</div>
-  <div class="summary">
+<main class="wrap" id="dashboard" data-now="{{ server_ms }}">
+  <noscript>请启用 JavaScript 以读取观测数据和操作拓扑图。</noscript>
+  <div class="alert" id="http-error" role="alert" hidden>实时状态暂不可读，保留最后一次读数。正在重试。</div>
+  <section class="panel summary" aria-label="机柜实时读数与活动事件">
+    {% for key, symbol, label, field, unit in [('temperature','temp','机柜温度','temperature_c','°C'), ('humidity','drop','相对湿度','humidity_pct','%RH')] %}
+    <div class="metric {{ key }}">
+      <div class="label">{{ icon(symbol) }}{{ label }}</div>
+      <div class="value"><span id="{{ key }}" class="missing">未上报</span><small id="{{ key }}-unit" hidden>{{ unit }}</small></div>
+      <small>{% if alerts.enabled %}设定区间 {{ alerts[field].min }}–{{ alerts[field].max }} {{ unit }}{% else %}阈值告警已停用{% endif %}</small>
+    </div>
+    {% endfor %}
     <div class="metric">
-      <div class="label">最近一次机柜温度</div>
-      <div class="value"><span id="temperature">—</span><small>°C</small></div>
-      <div class="detail">设备 <span class="source">{{ device_id }}</span></div>
+      <div class="label">{{ icon('clock') }}最新上报</div>
+      <div class="value"><span id="last-seen" class="missing">等待数据</span></div>
+      <small id="device-age">等待首条有效采样</small>
     </div>
     <div class="metric">
-      <div class="label">最近一次相对湿度</div>
-      <div class="value"><span id="humidity" class="missing">未上报</span><small id="humidity-unit" hidden>%RH</small></div>
-      <div class="detail">消息序号 <span id="sequence">—</span></div>
+      <div class="label">{{ icon('bell') }}活动事件</div>
+      <div class="value" id="events-state" aria-live="polite">—</div>
+      <small id="event-detail">等待健康观测</small>
     </div>
-    <div class="metric"><div class="label">采集状态</div><div class="state warn" id="device-state" aria-live="polite">等待数据</div><div class="detail" id="device-age">等待首条有效上报</div></div>
-    <div class="metric"><div class="label">消息服务</div><div class="state warn" id="broker-state">连接中</div><div class="detail" id="broker-detail">正在确认 MQTT 订阅</div></div>
-  </div>
-  <section aria-labelledby="ops-title">
-    <div class="section-head"><h2 id="ops-title">运维总览</h2><span id="health-observed">等待新的现场观测</span></div>
-    <div class="health-grid" id="health-grid"></div>
-    <div class="detail" id="ingestion-detail">正在读取入库状态</div>
   </section>
-  <section class="toolbar" aria-label="历史时间范围">
-    <label for="history-range">历史范围</label>
-    <select id="history-range"><option value="10m">最近 10 分钟</option><option value="24h">最近 24 小时</option><option value="7d">最近 7 天</option></select>
-    <button id="export-csv" type="button" disabled>导出 CSV</button>
-    <span class="detail" id="history-note">按接收时间记录 · 缺测处断线</span>
+  <div class="alert" id="incidents" role="status" hidden></div>
+
+  <section class="panel topology" aria-labelledby="topology-title">
+    <div class="heading">
+      <h2 id="topology-title">网络拓扑</h2>
+      <div class="switch" role="group" aria-label="拓扑视图">
+        <button type="button" id="show-live" aria-pressed="true" aria-controls="live">运行观测</button>
+        <button type="button" id="show-plan" aria-pressed="false" aria-controls="plan">分区规划</button>
+      </div>
+    </div>
+    <div id="live">
+      <div class="flow">
+        {{ component('telemetry', '模拟采集' if demo_mode else '设备采集', 'sensor', device_id) }}
+        <span class="link">发布{% if local %}<span> · iot</span>{% endif %}</span>
+        {% if local %}
+        {{ component('broker', 'MQTT 服务', 'broker', '容器内 1883' ~ (' · 本机 ' ~ mqtt_port if mqtt_port else '')) }}
+        {% else %}
+        {{ component('broker', '消息服务', 'broker', 'MQTT · 1883') }}
+        {% endif %}
+        <span class="link">订阅{% if local %}<span> · default</span>{% endif %}</span>
+        {{ component('storage', '数据入库', 'db', 'SQLite') }}
+      </div>
+      {% if not local %}
+      <div class="flow remote">
+        {{ component('wan', '现场 WAN', 'net', '现场观测') }}
+        <span class="link"></span>{{ component('wireguard', '现场隧道', 'shield', '现场观测') }}
+        <span class="link"></span>{{ component('remote_wireguard', '远程隧道', 'shield', '广州观测') }}
+        <span class="link"></span>{{ component('remote_http', '远程看板', 'screen', '广州观测') }}
+      </div>
+      {% endif %}
+      <div class="evidence" id="evidence" aria-live="polite" hidden></div>
+      <div class="caption">
+        <span>{% if local %}默认每 5 秒采样{% else %}网络快照过期时显示未知{% endif %}</span>
+        <span id="health-observed">选择节点查看依据</span>
+      </div>
+    </div>
+    <div id="plan" hidden>
+      <p class="plan-note">选择来源，查看网关和服务端口权限。</p>
+      <div class="map">
+        <div class="zones" role="group" aria-label="流量来源">
+          {% for zone in plan.sources %}
+          <button type="button" aria-pressed="{{ 'true' if loop.first else 'false' }}" data-zone="{{ zone.id }}"
+                  data-ports="{{ zone.allowed_ports | join(',') }}" data-router="{{ zone.router_address }}"
+                  data-note="{{ zone.description }}" aria-controls="router-address ports plan-detail">
+            <b>{{ zone.label }}</b><small>{{ zone.segment }}</small>
+          </button>
+          {% endfor %}
+        </div>
+        <div class="router">{{ icon('shield') }}<b>{{ plan.router }}</b><small id="router-address"></small></div>
+        <div class="target">
+          <b>服务区主机</b> <small>{{ plan.destination.address }}</small>
+          <small class="gateway">回程网关 {{ plan.destination.gateway }}</small>
+          <div id="ports" aria-live="polite">
+          {% for service in plan.services %}
+            <div data-port="{{ service.port }}"><b>{{ service.label }}</b><small>TCP {{ service.port }}</small><strong></strong></div>
+          {% endfor %}
+          </div>
+        </div>
+      </div>
+      <p class="plan-detail" id="plan-detail"></p>
+    </div>
   </section>
-  <div class="charts">
-    <section>
-      <div class="section-head"><h2>温度变化</h2><span id="temperature-range-label">最近 120 条有效采样 · °C</span></div>
-      <div class="plot"><canvas id="temperature-chart" aria-label="机柜温度历史曲线" role="img"></canvas><div class="empty" id="temperature-empty">等待有效温度上报</div></div>
+
+  <section aria-labelledby="trends-title" class="panel trends">
+    <div class="heading">
+      <h2 id="trends-title">环境趋势</h2>
+      <div class="actions">
+        <select id="history-range" aria-label="历史范围">
+          <option value="10m">最近 10 分钟</option><option value="24h">最近 24 小时</option><option value="7d">最近 7 天</option>
+        </select>
+        <button id="export-csv" type="button" disabled>{{ icon('download') }}导出 CSV</button>
+      </div>
+    </div>
+    <div class="caption" id="history-note" role="status">正在读取历史记录</div>
+    <p id="export-error" class="bad" role="alert" hidden></p>
+    <div class="charts">
+      {% for key, label in [('temperature','温度 · °C'), ('humidity','湿度 · %RH')] %}
+      <div class="chart {{ key }}">
+        <div class="chart-head"><h3>{{ label }}</h3><small id="{{ key }}-stats"></small></div>
+        <div class="plot">
+          <canvas id="{{ key }}-chart" aria-label="{{ label }}。左右方向键查看时间点" aria-describedby="{{ key }}-stats" tabindex="0" role="img"></canvas>
+          <span class="empty" id="{{ key }}-empty">暂时没有数据</span>
+          <output id="{{ key }}-tip" hidden></output>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <div class="logs">
+    <section class="panel" aria-labelledby="readings-title">
+      <div class="heading"><h2 id="readings-title">最近上报</h2><small id="readings-mode">原始样本</small></div>
+      <table><thead><tr id="readings-head"><th>接收时间</th><th>序号</th><th>温度 °C</th><th>湿度 %RH</th></tr></thead>
+        <tbody id="readings"><tr><td colspan="4">等待首条有效上报</td></tr></tbody>
+      </table>
     </section>
-    <section>
-      <div class="section-head"><h2>湿度变化</h2><span>相对湿度 · %RH</span></div>
-      <div class="plot"><canvas id="humidity-chart" aria-label="机柜湿度历史曲线" role="img"></canvas><div class="empty" id="humidity-empty">等待有效湿度上报</div></div>
+    <section class="panel" aria-labelledby="events-title">
+      <div class="heading"><h2 id="events-title">事件记录</h2><small id="log-state">正在读取</small></div>
+      <table><thead><tr><th>检测时间</th><th>事件</th><th>状态</th><th>持续</th></tr></thead>
+        <tbody id="events"><tr><td colspan="4">正在读取</td></tr></tbody>
+      </table>
     </section>
   </div>
-  <section>
-    <div class="section-head"><h2>最近上报</h2><button id="refresh" type="button">立即刷新</button></div>
-    <div class="table-wrap"><table><thead><tr><th>接收时间</th><th>消息序号</th><th>温度 °C</th><th>湿度 %RH</th></tr></thead><tbody id="readings"><tr><td colspan="4">等待首条有效上报</td></tr></tbody></table></div>
-  </section>
-  <section aria-labelledby="events-title">
-    <div class="section-head"><h2 id="events-title">故障与告警事件</h2><span id="events-state">等待事件记录</span></div>
-    <div class="table-wrap"><table><thead><tr><th>检测时间</th><th>事件</th><th>状态</th><th>持续时间</th></tr></thead><tbody id="events"><tr><td colspan="4">正在读取</td></tr></tbody></table></div>
-    <div class="detail">演示阈值由模拟配置提供；数据过期不代表温湿度已恢复。</div>
-  </section>
-  <div class="foot"><span id="version-info">正在读取运行版本</span><span id="last-seen">最近接收时间 —</span></div>
+  <footer>
+    <span>{% if alerts.enabled %}{{ '模拟阈值' if profile == 'simulated_demo' else '自定义阈值' }} · 连续越限 {{ alerts.trigger_seconds }} 秒触发，连续满足恢复条件 {{ alerts.recovery_seconds }} 秒解除。{% else %}环境阈值告警已停用，仍记录采集、订阅和存储故障。{% endif %}</span>
+    <span id="version-info"></span>
+  </footer>
 </main>
-<script>
-const $ = id => document.getElementById(id);
-let historyRows = [];
-let loading = false;
-let chartGapMs = 20000;
-let lastHistoryFetch = 0;
-let lastOpsFetch = 0;
-let historySelection = null;
-let offlineAfterSeconds = 20;
-const labels = {broker:'消息服务',telemetry:'采样',storage:'入库',wan:'现场 WAN',wireguard:'现场隧道',remote_wireguard:'远程隧道',remote_http:'广州访问'};
-for (const [key,label] of Object.entries(labels)) {
-  const cell=document.createElement('div'); cell.className='health-cell';
-  const name=document.createElement('div'); name.className='label'; name.textContent=label;
-  const value=document.createElement('div'); value.id='health-'+key; value.className='state warn'; value.textContent='未知';
-  const detail=document.createElement('div'); detail.id='health-detail-'+key; detail.className='detail'; detail.textContent='尚无新观测';
-  cell.append(name,value,detail); $('health-grid').append(cell);
-}
-
-function localTime(value) {
-  return value ? new Date(value).toLocaleString('zh-CN', {hour12:false}) : '—';
-}
-
-function displayNumber(value) {
-  return Number.isFinite(value) ? value.toFixed(1) : '未上报';
-}
-
-function stateText(id, text, kind) {
-  const node = $(id);
-  node.textContent = text;
-  node.className = 'state ' + kind;
-}
-
-function drawChart(canvasId, emptyId, field, fixedRange) {
-  const canvas = $(canvasId);
-  const rect = canvas.getBoundingClientRect();
-  const ratio = window.devicePixelRatio || 1;
-  canvas.width = Math.round(rect.width * ratio);
-  canvas.height = Math.round(rect.height * ratio);
-  const context = canvas.getContext('2d');
-  context.scale(ratio, ratio);
-  const width = rect.width, height = rect.height;
-  const left = 42, right = 12, top = 18, bottom = 30;
-  const validRows = historyRows.filter(row => Number.isFinite(row[field]));
-  $(emptyId).hidden = validRows.length > 0;
-  if (!validRows.length) return;
-  const values = validRows.map(row => row[field]);
-  const low = fixedRange ? fixedRange[0] : Math.floor(Math.min(...values) - 1);
-  const high = fixedRange ? fixedRange[1] : Math.ceil(Math.max(...values) + 1);
-  context.font = '11px system-ui';
-  context.lineWidth = 1;
-  for (let index = 0; index <= 4; index++) {
-    const y = top + (height - top - bottom) * index / 4;
-    context.strokeStyle = '#e6ece6';
-    context.beginPath();
-    context.moveTo(left, y);
-    context.lineTo(width - right, y);
-    context.stroke();
-    context.fillStyle = '#607269';
-    context.fillText((high - (high - low) * index / 4).toFixed(1), 1, y + 4);
-  }
-  const first = Date.parse(historyRows[0].received_at);
-  const last = Date.parse(historyRows[historyRows.length - 1].received_at);
-  const span = Math.max(1, last - first);
-  const x = row => left + (width - left - right) * (last === first ? 0.5 : (Date.parse(row.received_at) - first) / span);
-  const y = row => top + (height - top - bottom) * (high - row[field]) / (high - low);
-  context.strokeStyle = '#17634c';
-  context.lineWidth = 2;
-  context.beginPath();
-  let connected = false;
-  let previousTime = null;
-  for (const row of historyRows) {
-    if (!Number.isFinite(row[field])) {
-      connected = false;
-      continue;
-    }
-    const timestamp=Date.parse(row.received_at);
-    if (previousTime !== null && timestamp-previousTime >= chartGapMs) connected=false;
-    if (connected) context.lineTo(x(row), y(row));
-    else context.moveTo(x(row), y(row));
-    connected = true;
-    previousTime = timestamp;
-  }
-  context.stroke();
-  // Draw samples so isolated values on either side of a missing-data gap stay visible.
-  context.fillStyle = '#17634c';
-  for (const row of validRows) {
-    context.beginPath();
-    context.arc(x(row), y(row), 2, 0, Math.PI * 2);
-    context.fill();
-  }
-  context.fillStyle = '#607269';
-  context.fillText(new Date(first).toLocaleTimeString('zh-CN', {hour12:false}), left, height - 7);
-  const end = new Date(last).toLocaleTimeString('zh-CN', {hour12:false});
-  context.fillText(end, width - right - context.measureText(end).width, height - 7);
-}
-
-function drawCharts() {
-  drawChart('temperature-chart', 'temperature-empty', 'temperature_c');
-  drawChart('humidity-chart', 'humidity-empty', 'humidity_pct', [0, 100]);
-}
-
-function renderStatus(data) {
-  offlineAfterSeconds=data.offline_after_seconds || 20;
-  $('temperature').textContent = Number.isFinite(data.temperature_c) ? data.temperature_c.toFixed(1) : '—';
-  $('humidity').textContent = displayNumber(data.humidity_pct);
-  $('humidity').classList.toggle('missing', !Number.isFinite(data.humidity_pct));
-  $('humidity-unit').hidden = !Number.isFinite(data.humidity_pct);
-  $('sequence').textContent = data.seq ?? '—';
-  const labels = {online:['采集中','good'], stale:['采集离线','bad'], awaiting_data:['等待数据','warn']};
-  stateText('device-state', ...(labels[data.data_status] || ['状态未知','warn']));
-  $('device-age').textContent = data.age_seconds === null ? '等待首条有效上报' : `${Math.floor(data.age_seconds)} 秒前收到数据`;
-  stateText('broker-state', data.broker_connected ? '连接正常' : '连接中断', data.broker_connected ? 'good' : 'bad');
-  $('broker-detail').textContent = data.broker_connected ? '已连接并订阅采集主题' : '检查 MQTT 服务及访问凭据';
-  $('updated').textContent = '更新于 ' + new Date(data.observed_at).toLocaleTimeString('zh-CN', {hour12:false});
-  $('last-seen').textContent = '最近接收时间 ' + localTime(data.last_seen_at);
-  const counts=data.counters || {};
-  $('ingestion-detail').textContent=`最后入库：${localTime(data.last_persist_success_at || data.last_seen_at)} · 重复 ${counts.duplicates || 0} · 无效 ${counts.rejected || 0} · 入库失败 ${counts.persist_errors || counts.storage_errors || 0}`;
-}
-
-function renderHealth(data) {
-  const states={healthy:['正常','good'],unhealthy:['异常','bad'],unknown:['未知','warn']};
-  for (const key of Object.keys(labels)) {
-    const row=(data.components || {})[key] || {};
-    stateText('health-'+key,...(states[row.state] || states.unknown));
-    $('health-detail-'+key).textContent=`${row.source || '未观测'} · ${row.observed_at ? new Date(row.observed_at).toLocaleTimeString('zh-CN',{hour12:false}) : '等待更新'}`;
-    $('health-'+key).title=JSON.stringify(row.evidence || {});
-  }
-  $('health-observed').textContent='观测于 '+localTime(data.observed_at);
-}
-
-function renderEvents(data) {
-  const body=$('events'); body.replaceChildren();
-  const rows=(data.events || []).slice().reverse();
-  const names={broker_subscription_unavailable:'消息服务不可用',telemetry_stale:'采样过期',storage_write_failed:'数据写入失败',temperature_high:'温度偏高',temperature_low:'温度偏低',humidity_high:'湿度偏高',humidity_low:'湿度偏低',threshold_violation:'环境越限',threshold_exceeded:'环境越限'};
-  if (!rows.length) { const c=body.insertRow().insertCell(); c.colSpan=4; c.textContent='没有事件记录'; }
-  for (const item of rows.slice(0,20)) {
-    const row=body.insertRow(); const open=!item.ended_at;
-    const start=Date.parse(item.started_at || item.detected_at);
-    const end=item.ended_at ? Date.parse(item.ended_at) : Date.now();
-    const seconds=Math.max(0,Math.floor((end-start)/1000));
-    const ruleNames={'temperature_c.high':'温度偏高','temperature_c.low':'温度偏低','humidity_pct.high':'湿度偏高','humidity_pct.low':'湿度偏低',temperature_c_high:'温度偏高',temperature_c_low:'温度偏低',humidity_pct_high:'湿度偏高',humidity_pct_low:'湿度偏低'};
-    const title=ruleNames[item.rule_id] || names[item.event_type] || item.event_type;
-    const state=open?(item.recovery_observation==='unknown'?'缺测，无法确认恢复':'进行中'):(item.end_reason==='observation_interrupted'?'观测中断':'已恢复');
-    const values=[localTime(item.detected_at || item.started_at),title,state,Number.isFinite(seconds)?seconds+' 秒':'—'];
-    values.forEach((value,index)=>{ const c=row.insertCell();c.textContent=value;if(index===2)c.className=open?'event-active':'event-closed'; });
-  }
-  $('events-state').textContent=rows.filter(row=>!row.ended_at).length+' 个活动事件';
-}
-
-async function readJson(path) {
-  const response=await fetch(path,{cache:'no-store'});
-  if (!response.ok) throw Error('HTTP '+response.status);
-  return response.json();
-}
-
-function captureHistorySelection() {
-  const mode=$('history-range').value;
-  const duration={'10m':600000,'24h':86400000,'7d':604800000}[mode];
-  const end=new Date();
-  return Object.freeze({mode,start:new Date(end.getTime()-duration).toISOString(),end:end.toISOString()});
-}
-
-function rangeParameters(selection) {
-  return {start:selection.start,end:selection.end};
-}
-
-async function fetchHistory() {
-  const selection=captureHistorySelection();
-  const mode=selection.mode;
-  const range=rangeParameters(selection);
-  let rows,gapMs,label;
-  if (mode==='10m') {
-    const result=await readJson('/api/history?'+new URLSearchParams({...range,limit:'240'}));
-    rows=result.readings;gapMs=offlineAfterSeconds*1000;
-    label='最近 10 分钟 · 原始采样 · °C';
-  } else {
-    const result=await readJson('/api/history/range?'+new URLSearchParams({...range,resolution:'auto'}));
-    rows=(result.buckets || []).map(bucket=>({received_at:bucket.started_at,seq:null,temperature_c:bucket.temperature_c?.avg ?? null,humidity_pct:bucket.humidity_pct?.avg ?? null}));
-    gapMs=(result.resolution_seconds || 60)*1500;
-    label=(mode==='24h'?'最近 24 小时':'最近 7 天')+' · 时间桶均值';
-  }
-  // A response for an old selection must not replace a newly selected range.
-  if ($('history-range').value!==mode) return;
-  historyRows=rows;chartGapMs=gapMs;historySelection=selection;
-  $('temperature-range-label').textContent=label;
-  $('export-csv').disabled=false;
-  renderRows(historyRows);drawCharts();lastHistoryFetch=Date.now();
-}
-
-function renderRows(rows) {
-  const body = $('readings');
-  body.replaceChildren();
-  if (!rows.length) {
-    const cell = body.insertRow().insertCell();
-    cell.colSpan = 4;
-    cell.textContent = '等待首条有效上报';
-    return;
-  }
-  for (const item of rows.slice(-10).reverse()) {
-    const row = body.insertRow();
-    const values = [localTime(item.received_at), item.seq ?? '—', displayNumber(item.temperature_c), displayNumber(item.humidity_pct)];
-    for (const value of values) row.insertCell().textContent = value;
-  }
-}
-
-async function refresh() {
-  if (loading) return;
-  loading = true;
-  try {
-    renderStatus(await readJson('/api/status'));
-    $('http-error').hidden = true;
-    const historyInterval=$('history-range').value==='10m'?2000:10000;
-    if (Date.now()-lastHistoryFetch>=historyInterval) {
-      try {await fetchHistory();$('history-note').textContent='按接收时间记录 · 缺测处断线';}
-      catch(error) {$('history-note').textContent='历史暂不可读，实时诊断继续更新';}
-    }
-    if (Date.now()-lastOpsFetch>=5000) {
-      const results=await Promise.allSettled([readJson('/api/health'),readJson('/api/events?limit=50')]);
-      if(results[0].status==='fulfilled')renderHealth(results[0].value);
-      else for(const key of Object.keys(labels))stateText('health-'+key,'未知','warn');
-      if(results[1].status==='fulfilled')renderEvents(results[1].value);
-      else $('events-state').textContent='事件存储暂不可读';
-      lastOpsFetch=Date.now();
-    }
-  } catch (error) {
-    $('http-error').hidden = false;
-    for(const key of Object.keys(labels))stateText('health-'+key,'未知','warn');
-  } finally {
-    loading = false;
-  }
-}
-
-$('refresh').addEventListener('click', refresh);
-$('history-range').addEventListener('change',()=>{historySelection=null;$('export-csv').disabled=true;lastHistoryFetch=0;refresh();});
-$('export-csv').addEventListener('click',()=>{
-  if (historySelection && historySelection.mode===$('history-range').value)
-    window.location.href='/api/history/export.csv?'+new URLSearchParams(rangeParameters(historySelection));
-});
-readJson('/api/version').then(value=>{$('version-info').textContent=`${value.version || '本地版本'} · ${(value.git_commit || '').slice(0,12)}`;}).catch(()=>{$('version-info').textContent='版本信息暂不可读';});
-window.addEventListener('resize', drawCharts);
-refresh();
-setInterval(refresh, 2000);
-</script>
 </body>
 </html>

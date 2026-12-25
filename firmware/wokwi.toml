@@ -1,4 +1,4 @@
 [wokwi]
 version = 1
-firmware = '.pio/build/esp32dev-wokwi/firmware.bin'
-elf = '.pio/build/esp32dev-wokwi/firmware.elf'
+firmware = '../../tmp/warehouse-netops/firmware/build/esp32dev-wokwi/firmware.bin'
+elf = '../../tmp/warehouse-netops/firmware/build/esp32dev-wokwi/firmware.elf'

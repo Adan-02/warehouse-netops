@@ -17,7 +17,7 @@ FIXTURE = Path("/tmp/trial-fixture")
 ID = "a" * 32
 NEXT = "b" * 32
 RULE = "firewall.iot_mqtt"
-ORIGINAL = {RULE: "rule", RULE + ".src": "iot", RULE + ".dest": "service",
+ORIGINAL = {RULE: "rule", RULE + ".name": "Warehouse-IoT-MQTT", RULE + ".src": "iot", RULE + ".dest": "service",
             RULE + ".dest_ip": "192.168.30.10", RULE + ".proto": "tcp",
             RULE + ".dest_port": "1883", RULE + ".family": "ipv4", RULE + ".target": "ACCEPT",
             "firewall.office_dashboard.dest_port": "8080"}
@@ -43,27 +43,68 @@ class FirewallTrial(unittest.TestCase):
         LIVE.parent.mkdir(exist_ok=True)
         LIVE.write_text(json.dumps(ORIGINAL, indent=2))
         self.original = LIVE.read_bytes()
+        self.kernel = FIXTURE / "kernel"
+        shutil.copyfile(LIVE, self.kernel)
         executable(FIXTURE / "uci", '''#!/usr/bin/env python3
+# In UCI -P selects a change path AND disables commits. A read from the
+# same change directory may still see the staged edits.
 import json, pathlib, sys
 args=sys.argv[1:]
 folder=pathlib.Path('/etc/config')
+delta=None
+commit=True
 while args and args[0].startswith('-'):
     flag=args.pop(0)
-    if flag in ('-c','-P'):
-        value=args.pop(0)
-        if flag=='-c': folder=pathlib.Path(value)
+    if flag in ('-c','-P','-t'):
+        value=pathlib.Path(args.pop(0))
+        if flag=='-c': folder=value
+        else:
+            delta=value/'firewall'
+            commit=flag!='-P'
 cmd=args.pop(0)
 if cmd=='changes':
     if pathlib.Path('/tmp/trial-fixture/edits').exists(): print('firewall.external=yes')
     sys.exit(0)
 path=folder/'firewall'
-data=json.loads(path.read_bytes())
+data=json.loads((delta if delta and delta.is_file() else path).read_bytes())
 if cmd=='get':
     if args[0] not in data: sys.exit(1)
     print(data[args[0]])
 elif cmd=='set':
-    key,value=args[0].split('=',1);data[key]=value;path.write_text(json.dumps(data))
-elif cmd!='commit': sys.exit(1)
+    key,value=args[0].split('=',1);data[key]=value;delta.write_text(json.dumps(data))
+elif cmd=='commit':
+    if commit and not pathlib.Path('/tmp/trial-fixture/no_commit').exists():
+        if pathlib.Path('/tmp/trial-fixture/format_only').exists():
+            data=json.loads(path.read_bytes())
+        path.write_text(json.dumps(data))
+        delta.unlink()
+else: sys.exit(1)
+''')
+        executable(FIXTURE / "nft", '''#!/usr/bin/env python3
+import json, pathlib, sys
+path=pathlib.Path('/tmp/trial-fixture')
+config=json.loads((path/'kernel').read_bytes())
+if sys.argv[1:6]!=['-n','list','chain','inet','fw4']: sys.exit(1)
+chain=sys.argv[6]
+print('table inet fw4 {')
+print(' chain '+chain+' {')
+if chain=='forward':
+    print(' type filter hook forward priority 0; policy drop;')
+    print(' ct state vmap { 0x1 : drop, 0x2 : accept, 0x4 : accept } comment "!fw4: Handle forwarded flows"')
+    if not (path/'no_dispatch').exists():
+        print(' iifname "br-iot" jump forward_iot comment "!fw4: Handle iot IPv4/IPv6 forward traffic"')
+elif chain=='accept_to_service':
+    print(' oifname "br-service" counter packets 18 bytes 1260 accept comment "!fw4: accept service IPv4/IPv6 traffic"')
+elif chain=='forward_iot':
+    if (path/'extra_rule').exists(): print(' accept')
+    if config.get('firewall.iot_mqtt.enabled')!='0':
+        src='ip saddr 192.168.20.100 ' if config.get('firewall.iot_mqtt.src_ip') else ''
+        print(' '+src+'ip daddr 192.168.30.10 tcp dport 1883 counter packets 11 bytes 692 jump accept_to_service comment "!fw4: Warehouse-IoT-MQTT"')
+    print(' counter packets 0 bytes 0 drop comment "!fw4: Warehouse-iot-forward-deny"')
+    print(' jump drop_to_iot')
+else: sys.exit(1)
+print(' }')
+print('}')
 ''')
         executable(FIXTURE / "ubus", "#!/bin/sh\necho guard\n")
         executable(FIXTURE / "jsonfilter", "#!/bin/sh\ncat >/dev/null\necho true\n")
@@ -72,6 +113,9 @@ echo "$1" >> /tmp/trial-fixture/calls
 if [ -f /tmp/trial-fixture/fail_reload ] && [ "$1" = reload ]; then exit 1; fi
 if [ -f /tmp/trial-fixture/reject_once ] && [ "$1" = check ]; then
     rm /tmp/trial-fixture/reject_once; exit 1
+fi
+if [ "$1" = reload ] && [ ! -f /tmp/trial-fixture/skip_load ]; then
+    cp /etc/config/firewall /tmp/trial-fixture/kernel
 fi
 exit 0
 ''')
@@ -96,6 +140,73 @@ exit 0
         self.assertEqual(other.read_text(), "keep")
         self.assertEqual(LIVE.read_bytes(), self.original)
         self.assertFalse((ROOT / "pending").exists())
+
+    def test_successful_commit_must_materialize_the_intended_rule(self):
+        for flag in ("no_commit", "format_only"):
+            with self.subTest(flag=flag):
+                marker = FIXTURE / flag
+                marker.touch()
+                self.invoke("start", ID, "sensor-only", check=False)
+                marker.unlink()
+                self.assertEqual(self.invoke("status", ID)["state"], "unknown")
+                self.assertEqual(LIVE.read_bytes(), self.original)
+                self.assertFalse(self.calls.exists())
+                self.assertFalse((ROOT / "pending").exists())
+
+    def test_already_scoped_is_not_a_successful_change(self):
+        for identifier, addr in ((ID, "192.168.20.100"), (NEXT, "192.168.20.100/32")):
+            LIVE.write_text(json.dumps(ORIGINAL | {RULE + ".src_ip": addr}))
+            shutil.copyfile(LIVE, self.kernel)
+            result = self.invoke("start", identifier, "sensor-only")
+            self.assertEqual(result["state"], "unchanged")
+            self.assertEqual(result["verified_policy"], "sensor-only")
+            self.assertIsNone(result["applied_at"])
+            self.assertFalse(self.calls.exists())
+            self.assertFalse((ROOT / "pending").exists())
+            self.assertEqual(self.invoke("confirm", identifier), result)
+
+    def test_reload_success_without_runtime_change_is_rolled_back(self):
+        (FIXTURE / "skip_load").touch()
+        result = self.start()
+        self.assertEqual(result["state"], "rolled_back")
+        self.assertIsNone(result["applied_at"])
+        self.assertIsNone(result["verified_policy"])
+        self.assertEqual(LIVE.read_bytes(), self.original)
+
+    def test_drift_in_runtime_dispatch_or_extra_allow_blocks_confirmation(self):
+        result = self.start()
+        self.assertEqual(result["verified_policy"], "sensor-only")
+        for bad in ("no_dispatch", "extra_rule"):
+            marker = FIXTURE / bad
+            marker.touch()
+            self.invoke("confirm", ID, check=False)
+            self.assertEqual(self.invoke("status", ID)["state"], "pending")
+            marker.unlink()
+        self.kernel.write_bytes(self.original)
+        self.invoke("confirm", ID, check=False)
+        self.assertEqual(self.invoke("status", ID)["state"], "pending")
+
+    def test_inconsistent_baseline_or_simultaneous_lab_trial_blocks_start(self):
+        (FIXTURE / "extra_rule").touch()
+        self.invoke("start", ID, "sensor-only", check=False)
+        (FIXTURE / "extra_rule").unlink()
+        lab = Path("/etc/warehouse-netops-guard")
+        lab.mkdir(exist_ok=True)
+        try:
+            (lab / "active").write_text("test")
+            self.invoke("start", ID, "sensor-only", check=False)
+        finally:
+            (lab / "active").unlink()
+            lab.rmdir()
+        self.assertFalse(self.calls.exists())
+
+    def test_restoration_check_includes_kernel_policy(self):
+        self.start("demo-block")
+        (FIXTURE / "skip_load").touch()
+        (ROOT / ID / "deadline").write_text("0")
+        self.invoke("expire")
+        self.assertEqual(self.invoke("status", ID)["state"], "recovery_failed")
+        self.assertTrue((ROOT / "pending").exists())
 
     def test_good_candidate_can_be_confirmed_once(self):
         self.assertEqual(self.invoke("status", ID)["state"], "unknown")

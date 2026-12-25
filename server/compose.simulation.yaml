@@ -1,0 +1,68 @@
+# Applied only by tools/lab.py to a unique loopback project.
+x-sim-id: &identity
+  WAREHOUSE_SCENE: local-demo
+  WAREHOUSE_INSTANCE: ${WAREHOUSE_INSTANCE:?Initialize the local simulation}
+  DEMO_MODE: "true"
+x-sim-labels: &labels
+  io.warehouse.instance: ${WAREHOUSE_INSTANCE:?Initialize the local simulation}
+  io.warehouse.scene: local-demo
+
+services:
+  broker:
+    # The only service shared by the publishing and application networks.
+    networks: [default, iot]
+    environment: *identity
+    labels:
+      <<: *labels
+      io.warehouse.inputs: ${SIM_INPUT_BROKER:?Use tools/lab.py}
+    restart: "no"
+  dashboard:
+    networks: [default]
+    environment:
+      <<: *identity
+      SIM_MQTT_PORT: ${MQTT_BIND_PORT:?Simulation loopback port required}
+    labels:
+      <<: *labels
+      io.warehouse.inputs: ${SIM_INPUT_DASHBOARD:?Use tools/lab.py}
+    restart: "no"
+  simulator:
+    profiles: ["stream"]
+    networks: [iot]
+    # Native Linux bind mounts preserve the host owner of the 0600 device file.
+    user: "${SIM_USER:-10001:10001}"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    image: ${DASHBOARD_IMAGE:?Simulation dashboard image required}
+    labels:
+      <<: *labels
+      io.warehouse.inputs: ${SIM_INPUT_SIMULATOR:?Use tools/lab.py}
+    environment: *identity
+    entrypoint: ["python", "/sim/publish_sensor.py", "--host", "broker", "--port", "1883",
+                 "--confirm-demo", "--credentials-file", "/sim/device.env"]
+    command: ["--interval", "5"]
+    volumes:
+      - ../tools/publish_sensor.py:/sim/publish_sensor.py:ro
+      - ${SIM_DEVICE_FILE:?Device credentials required}:/sim/device.env:ro
+    depends_on:
+      dashboard:
+        condition: service_healthy
+    restart: "on-failure:3"
+    logging:
+      driver: json-file
+      options:
+        max-size: "2m"
+        max-file: "2"
+
+volumes:
+  dashboard_data:
+    labels: *labels
+  broker_data:
+    labels: *labels
+networks:
+  default:
+    driver: bridge
+    labels: *labels
+  iot:
+    driver: bridge
+    internal: true
+    labels: *labels

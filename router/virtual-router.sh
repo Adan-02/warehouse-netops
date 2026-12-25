@@ -341,7 +341,9 @@ reload_services() {
     timeout 25 /etc/init.d/network reload || failed=1
     timeout 25 /etc/init.d/dnsmasq restart || failed=1
     if [ -x /etc/init.d/odhcpd ]; then timeout 25 /etc/init.d/odhcpd restart || failed=1; fi
-    timeout 25 /etc/init.d/firewall restart || failed=1
+    # fw4 restart removes the live table before loading the new one.
+    # Reload replaces the rules in one nft transaction. Never fall back to restart.
+    timeout 25 /etc/init.d/firewall reload || failed=1
     [ "$failed" = 0 ]
 }
 

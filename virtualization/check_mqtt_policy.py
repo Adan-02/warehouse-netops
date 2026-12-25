@@ -54,7 +54,7 @@ def main():
     except ImportError:
         from console import Console
     runner=LabSession(Console)
-    report={'observed_at':datetime.now(timezone.utc).isoformat(),'scope':'MQTT negative authorization from IoT VM, no routing mutation','checks':[]}
+    report={'observed_at':datetime.now(timezone.utc).isoformat(),'scope':'MQTT negative authorization from IoT VM','checks':[]}
     def add(name,passed,evidence):report['checks'].append({'name':name,'status':'pass' if passed else 'failed','evidence':evidence})
     try:
         inventory=runner.guest('iot','inventory');ready=network_ready('iot',inventory)

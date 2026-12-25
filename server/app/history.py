@@ -36,9 +36,10 @@ def recent_readings(connection,limit=120,start=None,end=None):
         first,last=range_bounds(start,end)
         where=' WHERE received_at>=? AND received_at<?'
         parameters.extend((first,last))
-    rows=connection.execute('SELECT seq,temperature_c,humidity_pct,received_at FROM readings'+where+' ORDER BY id DESC LIMIT ?',(*parameters,limit)).fetchall()
-    return [{'seq':seq,'temperature_c':temperature,'humidity_pct':humidity,'received_at':iso_timestamp(received)}
-            for seq,temperature,humidity,received in reversed(rows)]
+    rows=connection.execute('SELECT seq,temperature_c,humidity_pct,received_at,boot_id FROM readings'+where+' ORDER BY id DESC LIMIT ?',(*parameters,limit)).fetchall()
+    return [{'seq':seq,'temperature_c':temperature,'humidity_pct':humidity,'received_at':iso_timestamp(received),
+             **({'boot_id':boot} if boot else {})}
+            for seq,temperature,humidity,received,boot in reversed(rows)]
 
 
 def open_reader(path):

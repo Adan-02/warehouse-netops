@@ -64,7 +64,7 @@ def main(argv=None):
     try:
         execute(iot, 'sudo install -d -m 0755 -o warehouse -g warehouse /opt/warehouse-netops/tools; sudo install -d -m 0750 -o warehouse -g warehouse /etc/warehouse')
         upload_text(iot, '/opt/warehouse-netops/tools/publish_sensor.py', (PROJECT/'tools/publish_sensor.py').read_text(encoding='utf-8'))
-        upload_text(iot, '/etc/warehouse/device.env', 'MQTT_DEVICE_PASSWORD='+password+'\n', 0o600)
+        upload_text(iot, '/etc/warehouse/device.env', 'DEMO_MODE=true\nWAREHOUSE_SCENE=vm-demo\nMQTT_DEVICE_PASSWORD='+password+'\n', 0o600)
         upload_text(iot, '/home/warehouse/warehouse-sensor-sim.service', (PROJECT/'virtualization/systemd/warehouse-sensor-sim.service').read_text())
         execute(iot, 'sudo install -m 0644 /home/warehouse/warehouse-sensor-sim.service /etc/systemd/system/warehouse-sensor-sim.service; sudo systemctl daemon-reload; sudo systemctl enable warehouse-sensor-sim.service')
         print('IoT publisher and private device credential installed; it will start only after the final-network reboot', flush=True)

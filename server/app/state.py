@@ -1,4 +1,5 @@
 """Transactional telemetry, process health and durable incident transitions."""
+import hashlib
 import json
 import logging
 import math
@@ -11,12 +12,19 @@ import uuid
 
 from .config import defaults
 from .history import aggregate_history, iso_timestamp, open_export, open_reader, range_bounds, recent_readings
-from .migrations import SCHEMA_VERSION, migrate_database
+from .migrations import SCHEMA_VERSION, initialize_current, migrate_database
 from .thresholds import evaluate_threshold, sampling_interrupted
 
 DEVICE_ID='cabinet-01'
 TOPIC='warehouse/cabinet-01/telemetry'
 LOG=logging.getLogger('warehouse')
+
+
+def change_anchor(row):
+    """Distinguish two changes that reused both a cursor and an event ID."""
+    if row is None:
+        return None
+    return hashlib.sha256(json.dumps(row, separators=(',', ':')).encode()).hexdigest()
 
 
 def finite_number(value,field):
@@ -36,7 +44,7 @@ def parse_packet(payload):
         raise ValueError('payload exceeds 4096 bytes')
     try:
         value=json.loads(payload)
-    except (ValueError,UnicodeError) as error:
+    except (ValueError,UnicodeError,RecursionError) as error:
         raise ValueError('invalid JSON') from error
     if not isinstance(value,dict) or value.get('device_id')!=DEVICE_ID:
         raise ValueError('unexpected device_id')
@@ -62,7 +70,7 @@ def parse_reading(payload):
 
 
 class TelemetryService:
-    def __init__(self,db_path,offline_after_seconds=20,clock=time.time,monotonic=time.monotonic,config=None):
+    def __init__(self,db_path,offline_after_seconds=20,clock=time.time,monotonic=time.monotonic,config=None,*,current_only=False):
         self.path=str(db_path)
         Path(db_path).parent.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(db_path,check_same_thread=False,timeout=2)
@@ -73,31 +81,32 @@ class TelemetryService:
         self.config=config or defaults()
         self.offline_after_seconds=offline_after_seconds
         self.mqtt_subscription_active=False
-        self.storage_state='healthy'
+        self.storage_state='unknown'
         self.last_persist_error_at=None
         self.last_persist_error=None
-        self.last_persist_success_at=None
         self.counters={key:0 for key in ('accepted','rejected','duplicates','conflicts','out_of_order','closed_session','gaps','persist_errors')}
         self._active={}
         self._pending=[]
         self._pending_lost=0
         self._threshold_pending={}
-        self._threshold_sample_gap=False
+        self._subscription_sample=False
         # First background tick also performs retention; frequent restarts must
         # not postpone cleanup indefinitely.
         self._last_cleanup=monotonic()-86400
         self._stop=threading.Event()
         self._thread=None
         self._closed=False
-        self._migrate()
+        self.stream_id=initialize_current(self.db) if current_only else migrate_database(self.db)
         row=self.db.execute('SELECT seq,temperature_c,humidity_pct,received_at,boot_id FROM readings ORDER BY id DESC LIMIT 1').fetchone()
         self._latest=({'seq':row[0],'temperature_c':row[1],'humidity_pct':row[2],
                       'received_at':row[3],'boot_id':row[4]} if row else None)
         self.last_persist_success_at=row[3] if row else None
+        # Anchor historical age once. A future timestamp has no trustworthy
+        # age, and even recent history cannot establish a live collection.
+        historical_age=self.clock()-row[3] if row else None
+        self._latest_monotonic=(self.monotonic()-historical_age
+                                if historical_age is not None and historical_age>=0 else None)
         self._interrupt_old_events()
-
-    def _migrate(self):
-        migrate_database(self.db)
 
     def _interrupt_old_events(self):
         now=self.clock()
@@ -121,6 +130,9 @@ class TelemetryService:
     def set_mqtt_subscription_active(self,active):
         with self.lock:
             self.mqtt_subscription_active=bool(active)
+            if not active:
+                self._subscription_sample=False
+                self._threshold_pending.clear()
 
     def set_broker_connected(self,connected):
         """Retained for old callers; a transport connection alone is insufficient."""
@@ -135,6 +147,7 @@ class TelemetryService:
             raise
         with self.lock:
             now=self.clock()
+            received=self.monotonic()
             boot=value['boot_id']
             gap=0
             try:
@@ -174,20 +187,24 @@ class TelemetryService:
                 except sqlite3.Error: pass
                 self._storage_failure(error)
                 raise
-            # A new sample can arrive before the background evaluator runs
-            # again (for example after a suspended VM resumes). Do not count
-            # that unobserved gap as continuous threshold/recovery evidence.
-            previous_received_at=self._latest['received_at'] if self._latest else None
-            self._threshold_sample_gap |= sampling_interrupted(previous_received_at,now,self.offline_after_seconds)
+            # A gap or boot change can occur entirely between two ticks.
+            previous=self._latest
+            sample_gap=(sampling_interrupted(self._latest_monotonic,received,self.offline_after_seconds)
+                        or (previous is not None and (boot!=previous['boot_id'] or value['seq']!=previous['seq']+1)))
             self._latest=dict(value,received_at=now)
+            self._latest_monotonic=received
+            self._subscription_sample=self.mqtt_subscription_active
             self.last_persist_success_at=now
             self.storage_state='healthy'
             self.counters['accepted']+=1
             self.counters['gaps']+=gap
+            self._evaluate_thresholds(sample_gap)
+            self._flush_events()
             return {'accepted':True,'reason':'stored'}
 
     def _storage_failure(self,error):
         self.storage_state='unhealthy'
+        self._threshold_pending.clear()
         self.last_persist_error_at=self.clock()
         self.last_persist_error=type(error).__name__
         self.counters['persist_errors']+=1
@@ -195,13 +212,24 @@ class TelemetryService:
             'observed_at':iso_timestamp(self.clock())},separators=(',',':')))
         self._condition('storage_write_failed',True,{'error_type':type(error).__name__})
 
+    def _freshness(self):
+        if self._latest_monotonic is None:
+            return 'awaiting_data',None
+        age=self.monotonic()-self._latest_monotonic
+        if age>=self.offline_after_seconds:
+            return 'stale',age
+        return ('online' if self.counters['accepted'] else 'awaiting_data'),age
+
+    def _threshold_sample_fresh(self):
+        return (self._subscription_sample and self.storage_state=='healthy'
+                and self._freshness()[0]=='online')
+
     def status(self):
         """Use the last committed snapshot; diagnosis survives a bad database."""
         with self.lock:
             row=self._latest
             now=self.clock()
-            age=max(0,now-row['received_at']) if row else None
-            data='awaiting_data' if not row else 'online' if age<self.offline_after_seconds else 'stale'
+            data,age=self._freshness()
             return {'device_id':DEVICE_ID,'status':data if self.mqtt_subscription_active else 'broker_disconnected',
                 'data_status':data,'broker_connected':self.mqtt_subscription_active,
                 'seq':row['seq'] if row else None,'temperature_c':row['temperature_c'] if row else None,
@@ -222,8 +250,10 @@ class TelemetryService:
             'ended_at':iso_timestamp(event.get('ended_at')),
             'state':'active' if event.get('ended_at') is None else 'interrupted' if event.get('end_reason')=='observation_interrupted' else 'resolved'}
         if result['state']=='active' and event['event_type']=='threshold_exceeded':
-            current=self.status()
-            result['recovery_observation']='available' if (current['data_status']=='online' and self.mqtt_subscription_active and self.storage_state=='healthy') else 'unknown'
+            with self.lock:
+                field=event['evidence'].get('field')
+                observed=self._threshold_sample_fresh() and self._latest.get(field) is not None
+                result['recovery_observation']='available' if observed else 'unknown'
         return result
 
     def live_events(self):
@@ -272,23 +302,23 @@ class TelemetryService:
 
     def tick(self):
         with self.lock:
-            status=self.status()
+            data,age=self._freshness()
             self._condition('broker_subscription_unavailable',not self.mqtt_subscription_active,{'broker_connected':self.mqtt_subscription_active})
-            self._condition('telemetry_stale',status['data_status']=='stale',
-                {'last_seen_at':status['last_seen_at'],'offline_after_seconds':self.offline_after_seconds},
-                started_at=self._latest['received_at']+self.offline_after_seconds if self._latest else None)
+            self._condition('telemetry_stale',data=='stale',
+                {'last_seen_at':iso_timestamp(self.last_persist_success_at),'offline_after_seconds':self.offline_after_seconds},
+                started_at=self.clock()-(age-self.offline_after_seconds) if data=='stale' else None)
             self._condition('storage_write_failed',self.storage_state=='unhealthy',{'error_type':self.last_persist_error})
-            self._evaluate_thresholds(status)
             self._flush_events()
             if self.monotonic()-self._last_cleanup>=86400:
                 if self._cleanup(): self._last_cleanup=self.monotonic()
 
-    def _evaluate_thresholds(self,status):
+    def _evaluate_thresholds(self,sample_gap):
+        """Consume each committed sample exactly once, including between ticks."""
         alerts=self.config['alerts']
-        sample_fresh=(alerts['enabled'] and self.mqtt_subscription_active
-                      and status['data_status']=='online' and self.storage_state=='healthy')
-        now_monotonic=self.monotonic()
-        now_utc=self.clock()
+        if not alerts['enabled']:
+            self._threshold_pending.clear()
+            return
+        sample_fresh=self._threshold_sample_fresh()
         for field in ('temperature_c','humidity_pct'):
             for direction in ('low','high'):
                 rule=field+'_'+direction
@@ -296,11 +326,11 @@ class TelemetryService:
                 limits=alerts[field]
                 active=key in self._active
                 decision=evaluate_threshold(
-                    value=status.get(field),direction=direction,limits=limits,active=active,
+                    value=self._latest[field],direction=direction,limits=limits,active=active,
                     pending=self._threshold_pending.get(rule),sample_fresh=sample_fresh,
-                    now_monotonic=now_monotonic,now_utc=now_utc,
+                    now_monotonic=self._latest_monotonic,now_utc=self._latest['received_at'],
                     trigger_seconds=alerts['trigger_seconds'],recovery_seconds=alerts['recovery_seconds'],
-                    sample_gap=self._threshold_sample_gap)
+                    sample_gap=sample_gap)
                 if decision.pending is None:
                     self._threshold_pending.pop(rule,None)
                 else:
@@ -308,10 +338,9 @@ class TelemetryService:
                 if decision.action in ('raise','recover'):
                     duration=alerts['trigger_seconds'] if decision.action=='raise' else alerts['recovery_seconds']
                     self._condition('threshold_exceeded',decision.action=='raise',
-                        {'field':field,'direction':direction,'value':status[field],'limits':dict(limits),
+                        {'field':field,'direction':direction,'value':self._latest[field],'limits':dict(limits),
                          'profile':self.config['profile'],'continuous_seconds':duration},rule=rule,
                         started_at=decision.started_at)
-        self._threshold_sample_gap=False
 
     def events(self,after_id=None,limit=50):
         with self.lock:
@@ -328,12 +357,17 @@ class TelemetryService:
         return {'events':result,'next_after_id':rows[-1][0] if rows else after_id or 0}
 
     def event_changes(self,after_id=0,limit=200):
+        select='SELECT change_id,event_id,transition,occurred_at,event_json FROM event_changes'
         with self.lock:
-            rows=self.db.execute('SELECT change_id,event_id,transition,occurred_at,event_json FROM event_changes WHERE change_id>? ORDER BY change_id LIMIT ?',(after_id,limit)).fetchall()
+            rows=self.db.execute(select+' WHERE change_id>? ORDER BY change_id LIMIT ?',(after_id,limit)).fetchall()
             latest=self.db.execute("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event_changes'),0)").fetchone()[0]
+            anchors={row[0]:change_anchor(row) for row in self.db.execute(
+                select+' WHERE change_id IN (?,?)',(after_id,latest))}
         return {'changes':[{'change_id':row[0],'event_id':row[1],'transition':row[2],
                             'occurred_at':iso_timestamp(row[3]),'event':json.loads(row[4])} for row in rows],
-                'next_after_id':rows[-1][0] if rows else after_id,'latest_change_id':latest}
+                'next_after_id':rows[-1][0] if rows else after_id,'latest_change_id':latest,
+                'stream_id':self.stream_id,'after_anchor':anchors.get(after_id),'latest_anchor':anchors.get(latest),
+                'next_anchor':change_anchor(rows[-1]) if rows else anchors.get(after_id)}
 
     def history(self,limit=120,start=None,end=None):
         with self.lock:

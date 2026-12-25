@@ -197,7 +197,8 @@ def http_script(prefix, source_ip, handshake=False, *, service_ip=SERVICE_IP, se
 def online(sample, source_ip=OFFICE_IP):
     value = sample.get("data", {})
     return (
-        sample.get("source_ip") == source_ip and sample.get("connected") is True
+        isinstance(value, dict) and value.get("scene") in (None, "legacy") and value.get("instance_id") is None
+        and sample.get("source_ip") == source_ip and sample.get("connected") is True
         and sample.get("status") == 200 and value.get("device_id") == "cabinet-01"
         and value.get("broker_connected") is True and value.get("data_status") == "online"
         and value.get("demo_mode") is True and type(value.get("seq")) is int

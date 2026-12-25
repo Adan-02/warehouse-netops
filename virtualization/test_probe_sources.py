@@ -15,6 +15,15 @@ except ImportError:
 
 
 class ProbeSourceTests(unittest.TestCase):
+    def test_local_runs_cannot_validate_vm_telemetry(self):
+        data = dict(device_id='cabinet-01', broker_connected=True, data_status='online',
+                    demo_mode=True, seq=6, offline_after_seconds=20)
+        sample = dict(source_ip=probes.OFFICE_IP, connected=True, status=200, data=data)
+        self.assertTrue(probes.online(sample))  # The old VM omitted scene and instance_id.
+        self.assertTrue(probes.online(dict(sample, data=dict(data, scene='legacy'))))
+        for other in (None, dict(data, scene='local-demo'), dict(data, instance_id='f'*32)):
+            self.assertFalse(probes.online(dict(sample, data=other)))
+
     def execute(self, source, prefix):
         with redirect_stdout(io.StringIO()) as output:
             exec(compile(source, '<remote-probe>', 'exec'), {})

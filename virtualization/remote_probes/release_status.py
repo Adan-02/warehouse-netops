@@ -1,8 +1,4 @@
-"""One-shot read-only release inventory executed on the service VM.
-
-This program can inspect pointers, image identity and HTTP state only. It has
-no installation, activation, rollback or filesystem-creation path.
-"""
+"""Read the release pointers, image identity and HTTP state on the service VM."""
 import json
 from pathlib import Path
 import subprocess

@@ -6,7 +6,7 @@ Install tools/publisher-requirements.txt in a virtual environment, then run:
 
 The operator must enable DEMO_MODE=true on the dashboard first. This publisher
 never queries TCP 8080: the IoT zone is intentionally forbidden to access it.
-The private env file needs MQTT_DEVICE_PASSWORD; MQTT_DEVICE_USERNAME, if set,
+The private env file needs DEMO_MODE=true and MQTT_DEVICE_PASSWORD; MQTT_DEVICE_USERNAME, if set,
 must be cabinet-01. Use --count 0 (the default) to run until interrupted.
 """
 
@@ -16,6 +16,7 @@ import argparse
 import ipaddress
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -59,7 +60,7 @@ def make_payload(sequence: int, boot_id: str | None = None, scenario: str = 'nor
     )
 
 
-def read_credentials(path: Path) -> tuple[str, str]:
+def read_credentials(path: Path, *, require_demo=False) -> tuple[str, str]:
     """Read a small dotenv file as data; never source/execute it or log values."""
     try:
         if path.stat().st_size > 64 * 1024:
@@ -90,16 +91,29 @@ def read_credentials(path: Path) -> tuple[str, str]:
         raise PublisherError("MQTT_DEVICE_USERNAME must be cabinet-01.")
     if not password or "\x00" in password:
         raise PublisherError("Credential file needs a nonempty MQTT_DEVICE_PASSWORD.")
-    if "DEMO_MODE" in fields and fields["DEMO_MODE"].lower() not in ("true", "1"):
-        raise PublisherError("Credential file indicates DEMO_MODE is disabled.")
+    if ("DEMO_MODE" in fields or require_demo) and fields.get("DEMO_MODE", "").lower() not in ("true", "1"):
+        raise PublisherError("Credential file must authorize DEMO_MODE=true.")
+    if fields.get("WAREHOUSE_SCENE", "vm-demo") not in ("local-demo", "vm-demo"):
+        raise PublisherError("This credential file is not for simulation.")
+    if require_demo and (os.getenv("DEMO_MODE", "true").lower() not in ("true", "1")
+                         or os.getenv("WAREHOUSE_SCENE", "vm-demo") != fields.get("WAREHOUSE_SCENE", "vm-demo")):
+        raise PublisherError("The current environment does not authorize this simulation.")
+    if require_demo and (fields.get("WAREHOUSE_SCENE") == "local-demo" or os.getenv("WAREHOUSE_INSTANCE")):
+        instance = fields.get("WAREHOUSE_INSTANCE", "")
+        if (not re.fullmatch("[0-9a-f]{32}", instance)
+                or instance != os.getenv("WAREHOUSE_INSTANCE")
+                or fields.get("WAREHOUSE_SCENE") != "local-demo"
+                or os.getenv("WAREHOUSE_SCENE") != "local-demo"
+                or os.getenv("DEMO_MODE") != "true"):
+            raise PublisherError("Simulation identity mismatch.")
     return username, password
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="显式模拟温湿度，经真实 TCP 从 IoT 网发布；不依赖 Docker")
+    parser = argparse.ArgumentParser(description="从 IoT 网发布模拟温湿度数据")
     parser.add_argument("--host", default="192.168.30.10")
     parser.add_argument("--port", type=int, default=1883)
-    parser.add_argument("--source-ip", help="绑定本机真实的 IoT IPv4 地址")
+    parser.add_argument("--source-ip", help="绑定本机的 IoT IPv4 地址")
     parser.add_argument("--credentials-file", type=Path, required=True, help="私有 KEY=value 文件；Linux 上设为 0600")
     parser.add_argument("--confirm-demo", action="store_true", help="确认服务端已开启 DEMO_MODE=true")
     parser.add_argument("--count", type=int, default=0, help="消息数；0 为持续运行，Ctrl+C 停止")
@@ -114,7 +128,7 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.confirm_demo:
-        parser.error("必须用 --confirm-demo 确认服务端 DEMO_MODE=true；本程序不会访问看板端口")
+        parser.error("必须用 --confirm-demo 确认服务端 DEMO_MODE=true")
     if not args.host.strip() or any(c.isspace() for c in args.host):
         parser.error("host 必须是非空主机名或地址")
     if not 1 <= args.port <= 65535:
@@ -123,13 +137,15 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("count 必须为 0 或 JSON 安全范围内的正整数")
     for option in ("interval", "connect_timeout", "publish_timeout"):
         value = getattr(args, option)
+        if option == "interval" and value == 0 and args.count > 0:
+            continue  # A finite, acknowledged batch can be sent without pacing.
         if not math.isfinite(value) or value <= 0:
             parser.error(f"{option.replace('_', '-')} 必须为有限正数")
     if args.source_ip:
         try:
             args.source_ip = str(ipaddress.IPv4Address(args.source_ip))
         except ipaddress.AddressValueError:
-            parser.error("source-ip 必须是本机真实的 IPv4 地址")
+            parser.error("source-ip 必须是本机的 IPv4 地址")
     return args
 
 
@@ -214,8 +230,7 @@ def run_publisher(args: argparse.Namespace, username: str, password: str, mqtt_m
 def main(argv: list[str] | None = None) -> int:
     args = parse_arguments(argv)
     try:
-        username, password = read_credentials(args.credentials_file)
-        print("SIMULATED source. Confirm dashboard DEMO_MODE=true. No HTTP/API access is attempted.", flush=True)
+        username, password = read_credentials(args.credentials_file, require_demo=True)
         run_publisher(args, username, password)
         return 0
     except KeyboardInterrupt:

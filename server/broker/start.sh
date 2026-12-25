@@ -5,6 +5,22 @@ umask 077
 : "${MQTT_VIEWER_PASSWORD:?missing dashboard password}"
 test "$MQTT_DEVICE_PASSWORD" != "$MQTT_VIEWER_PASSWORD"
 mkdir -p /tmp/warehouse-broker /mosquitto/data
+# Never attach an existing broker database to a different local simulation.
+marker=/mosquitto/data/.warehouse-origin
+[ ! -L "$marker" ] || exit 1
+case "${WAREHOUSE_SCENE:-legacy}" in
+  local-demo)
+    [ "${DEMO_MODE:-}" = true ] && [ "${#WAREHOUSE_INSTANCE}" = 32 ] || exit 1
+    case "$WAREHOUSE_INSTANCE" in *[!0-9a-f]*) exit 1 ;; esac
+    expected="local-demo:$WAREHOUSE_INSTANCE"
+    if [ ! -f "$marker" ]; then
+      [ -z "$(ls -A /mosquitto/data)" ] || { echo 'Unclassified broker volume' >&2; exit 1; }
+      (set -C; printf '%s\n' "$expected" > "$marker")
+    fi
+    [ "$(cat "$marker")" = "$expected" ] || { echo 'Broker identity mismatch' >&2; exit 1; } ;;
+  legacy) [ ! -e "$marker" ] && [ -z "${WAREHOUSE_INSTANCE:-}" ] || exit 1 ;;
+  *) exit 1 ;;
+esac
 printf 'cabinet-01:%s\nwarehouse-dashboard:%s\n' \
   "$MQTT_DEVICE_PASSWORD" "$MQTT_VIEWER_PASSWORD" > /tmp/warehouse-broker/passwords
 mosquitto_passwd -U /tmp/warehouse-broker/passwords

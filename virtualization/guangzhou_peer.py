@@ -1,6 +1,5 @@
 """Generate an owned, reversible Guangzhou WireGuard endpoint bundle.
 
-Generation is local only. Nothing here connects to a server or invokes SSH.
 The resulting directory contains a private key and must not be published.
 """
 
@@ -48,7 +47,7 @@ def generate_bundle(
     wan_interface: str = "eth0",
     bundle_id: str | None = None,
 ) -> dict[str, Path]:
-    """Create a fresh private bundle; never execute or connect to any host."""
+    """Create a fresh private bundle."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}", wan_interface) or wan_interface in {"lo", INTERFACE}:
         raise ValueError("Invalid WAN interface name")
     identifier = bundle_id or uuid.uuid4().hex
@@ -142,9 +141,9 @@ WantedBy=timers.target
         "peer_allowed_ips": [ROUTER_ADDRESS, SERVICE_ADDRESS],
         "listen_port": PORT,
         "wan_interface": wan_interface,
-        "scope": "Guangzhou only; no US access; no NAT/FORWARD/sysctl/default route changes",
+        "scope": "Guangzhou WireGuard",
         "rollback_keeps_private_backups": True,
-        "security_group": "Separate single UDP 51830 ingress rule is needed; this bundle does not edit cloud-provider rules",
+        "security_group": "Allow inbound UDP 51830",
     }
     path = output / "manifest.json"
     path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
@@ -159,7 +158,7 @@ WantedBy=timers.target
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate a private Guangzhou-only WireGuard deployment bundle")
+    parser = argparse.ArgumentParser(description="Generate a private Guangzhou WireGuard deployment bundle")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--server-private-key-file", type=Path, required=True)
     parser.add_argument("--router-public-key-file", type=Path, required=True)

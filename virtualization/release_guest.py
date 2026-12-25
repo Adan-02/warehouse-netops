@@ -1,8 +1,4 @@
-"""Owned service-VM release transactions. Run as the lab warehouse user.
-
-This file is uploaded through the pinned dedicated tunnel. It never changes
-networking, broker credentials, other Docker projects or existing data volumes.
-"""
+"""Run release transactions on the service VM as the warehouse user."""
 from __future__ import annotations
 
 import argparse

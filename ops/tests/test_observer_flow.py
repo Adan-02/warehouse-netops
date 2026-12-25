@@ -66,6 +66,63 @@ class PathContractTests(unittest.TestCase):
 
 
 class CycleDiagnosticsTests(unittest.TestCase):
+    def test_baseline_requires_the_reviewed_values_and_does_not_replay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            webhook = {'enabled':True, 'url':'https://example.test/receiver', 'secret':'example-only-secret'}
+            config = {'private_dir':directory, 'webhook':webhook}
+            source = 'a'*32
+            response = {'status':200, 'data':dict(latest_change_id=1, stream_id=source, changes=[],
+                                                  after_anchor=None, next_anchor='1'*64, latest_anchor='1'*64)}
+            path = Path(directory)/'outbox.sqlite3'
+            store = NotificationState(path)
+            store.initialize(150, webhook)
+            with self.assertRaises(observer.EventCursorMismatch):
+                store.accept_changes(response['data'], webhook)
+            store.close()
+            def inspect(expected=None):
+                return observer.event_baseline(config, expected, getter=lambda _:response)
+            with mock.patch.object(Path, 'chmod', side_effect=AssertionError('Inspection changed permissions')):
+                current = inspect()
+            self.assertFalse(current['accepted'])
+            for key, changed in (('stream_id','b'*32),('latest_change_id',2),('latest_anchor','2'*64)):
+                before = response['data'][key]
+                response['data'][key] = changed
+                with self.assertRaises(ValueError):
+                    inspect(current['review_id'])
+                response['data'][key] = before
+            self.assertEqual(inspect()['previous_cursor'], 150)
+            self.assertTrue(inspect(current['review_id'])['accepted'])
+            self.assertEqual(inspect()['previous_cursor'], 1)
+            self.assertIsNone(inspect()['previous_block'])
+            with self.assertRaises(ValueError):
+                inspect(inspect()['review_id'])
+            store = NotificationState(path)
+            self.assertEqual(store.summary()['deliveries'], {})
+            store.close()
+
+    def test_baseline_cli_cannot_fall_through_to_a_notification_cycle(self):
+        with mock.patch('sys.argv', ['observer', 'cloud', '--config', 'unused', '--inspect-event-baseline']), \
+                mock.patch.object(observer, 'private_config', return_value={}), \
+                mock.patch.object(observer, 'event_baseline', return_value={}) as inspect, \
+                mock.patch.object(observer, 'guangzhou_once') as cycle, redirect_stdout(io.StringIO()):
+            self.assertEqual(observer.main(), 0)
+            inspect.assert_called_once_with({}, None)
+            cycle.assert_not_called()
+
+    def test_cursor_rewind_is_visible_without_disabling_snapshots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            webhook = {'enabled':True, 'url':'https://example.test/receiver', 'secret':'example-only-secret'}
+            config = {'expected_peer':PEER, 'private_dir':directory, 'webhook':webhook}
+            store = NotificationState(Path(directory)/'outbox.sqlite3', clock=lambda:NOW)
+            store.initialize(150, webhook)
+            store.close()
+            result = observer.guangzhou_once(config, runner=runner, getter=getter, clock=lambda:NOW,
+                                             sender=lambda *_:self.fail('Unexpected delivery'))
+            self.assertEqual(result['stages']['event_sync']['reason_code'], 'event_cursor_mismatch')
+            self.assertEqual(result['notifications']['event_sync_block'], 'cursor_rewound')
+            self.assertTrue(result['report_delivered'])
+            self.assertEqual(result['stages']['maintenance']['state'], 'healthy')
+
     def test_failure_stages_persist_success_timestamps_and_do_not_block_maintenance(self):
         with tempfile.TemporaryDirectory() as directory:
             config = {'expected_peer': PEER, 'private_dir': directory, 'webhook': {'enabled': False}}

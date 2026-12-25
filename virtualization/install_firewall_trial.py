@@ -44,7 +44,7 @@ def check(relay):
     result = checked_service(relay, 'sudo -n ' + BRIDGE + ' status ' + CHECK_ID)
     row = json.loads(result)
     if row.get('id') != CHECK_ID or row.get('state') not in (
-        'unknown', 'pending', 'confirmed', 'rolled_back', 'recovery_failed'
+        'unknown', 'pending', 'unchanged', 'confirmed', 'rolled_back', 'recovery_failed'
     ):
         raise RuntimeError('Restricted router status returned an unexpected result')
     return {'remote_status_verified': True}

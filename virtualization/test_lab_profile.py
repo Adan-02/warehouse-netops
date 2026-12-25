@@ -16,11 +16,24 @@ import download_images as downloads
 
 
 class ProfileTests(unittest.TestCase):
-    def test_defaults_keep_existing_lab_compatible(self):
+    def test_default_runtime_uses_documents(self):
         with mock.patch.dict(os.environ,{},clear=True),mock.patch.object(Path,'home',return_value=Path('C:/Users/tester')),mock.patch.object(Path,'exists',return_value=False),mock.patch.object(Path,'is_symlink',return_value=False):
             result=lab_profile.load_profile()
-        self.assertTrue(result['runtime_dir'].endswith('Documents'+os.sep+'Codex'+os.sep+'warehouse-netops-runtime'))
+        self.assertEqual(Path(result['runtime_dir']), Path('C:/Users/tester/Documents/warehouse-netops-runtime'))
         self.assertEqual(result['cloud_ssh_alias'],'tencent-qq-ops')
+
+    def test_local_profile_overrides_the_user_profile(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {}, clear=True):
+            base = Path(temp)
+            user = base / '.config/warehouse-netops/lab.json'
+            local = base / 'project/.local/lab.json'
+            for file, suffix in ((user, 'user'), (local, 'local')):
+                file.parent.mkdir(parents=True)
+                file.write_text(json.dumps({'runtime_dir': str(base/suffix)}), encoding='utf-8')
+            with mock.patch.object(lab_profile, 'PROJECT', base/'project'), mock.patch.object(Path, 'home', return_value=base):
+                self.assertEqual(lab_profile.load_profile()['runtime_dir'], str(base/'local'))
+                local.unlink()
+                self.assertEqual(lab_profile.load_profile()['runtime_dir'], str(base/'user'))
 
     def test_explicit_machine_profile_overrides_paths_only(self):
         with tempfile.TemporaryDirectory() as temp:

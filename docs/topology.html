@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>仓库网络 · 拓扑与故障回放</title>
+<style>
+:root{--ink:#173633;--teal:#08715a;--quiet:#526c68;--line:#d6e4df;--back:#f3f6f5;--pale:#e7f6ee;--bad:#a63524}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--back);font:16px/1.6 "Segoe UI","Microsoft YaHei",system-ui,sans-serif}
+header{background:white;border-bottom:1px solid var(--line)}
+main,.bar{width:min(1176px,94vw);margin:auto}
+.bar,.brand,nav,.choice,.barlink,.link,.tools,.controls,.tile,.data{display:flex;align-items:center}
+.bar{min-height:76px;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.brand{font-size:20px;font-weight:700;gap:12px}
+.brand svg{padding:7px;background:var(--teal);border-radius:10px;color:white;width:39px;height:39px}
+svg{display:block;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;fill:none}
+button,a,input{font:inherit;cursor:pointer}
+button{border:1px solid var(--line);border-radius:9px;padding:9px 16px;background:#fff;color:var(--ink)}
+button:hover,a:hover{color:var(--teal);border-color:var(--teal)}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid #2c9dba;outline-offset:3px}
+button:disabled{opacity:.48;cursor:default}
+nav{gap:4px}
+nav button{background:none;border-color:transparent;font-weight:600}
+nav button[aria-pressed=true],.choice button[aria-pressed=true]{background:var(--teal);color:white}
+.barlink{color:var(--teal);font-size:15px;gap:9px;font-weight:600;text-decoration:none}
+.barlink svg{width:18px;height:18px}
+section{padding:clamp(20px,4vh,48px) 0 30px}
+[hidden]{display:none!important}
+h1,h2,p{margin:0}
+h1{font-size:clamp(25px,3.2vw,38px);line-height:1.36;letter-spacing:-.6px}
+h2{font-size:22px}
+.lead{margin-top:7px;color:var(--quiet);font-size:17px}
+.box{background:#fff;border:1px solid var(--line);border-radius:16px;padding:clamp(16px,2.8vw,36px);margin-top:24px}
+.flow{display:grid;grid-template-columns:1fr .5fr 1fr .5fr 1fr .5fr 1fr;align-items:center}
+.tile{background:#f9fbfa;gap:5px;padding:22px 10px 18px;flex-direction:column;position:relative}
+.tile[aria-pressed=true],.zones button[aria-pressed=true]{background:var(--pale);border-color:var(--teal);box-shadow:inset 0 0 0 1px var(--teal);color:#075f4d}
+.tile svg,.hub svg{width:46px;height:46px;color:var(--teal);margin-bottom:8px}
+.tile b,.zones b{font-size:18px}
+.tile small,.zones small,.hint,.foot{color:var(--quiet);font-size:14px}
+.tile em{position:absolute;top:8px;left:11px;font:600 13px Consolas,monospace;color:var(--quiet)}
+.link{color:#366960;gap:6px;flex-direction:column;padding:6px 9px;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+.link svg{width:100%;height:14px;overflow:visible}
+.link span{white-space:nowrap}
+.link small{font-size:13px}
+.data{border-top:1px solid var(--line);margin-top:28px;padding-top:24px;gap:32px;align-items:stretch}
+.data>div{flex:1;min-width:0}
+.data p{margin:8px 0;color:var(--quiet)}
+pre{background:#102f2f;color:#c0f3df;padding:20px 24px;border-radius:10px;font:15px/1.7 Consolas,"Microsoft YaHei",monospace;margin:0;display:flex;align-items:center;flex:1.1;white-space:pre-wrap;overflow-wrap:anywhere}
+.tag{font-size:14px;font-weight:600;color:var(--teal)}
+.foot{margin-top:16px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.diagram{display:grid;grid-template-columns:1.04fr .55fr .87fr .55fr 1.25fr;align-items:center}
+.zones{display:grid;gap:10px}
+.zones button{text-align:left;padding:10px 16px}
+.zones small,.zones b,.hub small,.hub strong,.ports small{display:block}
+.hub{text-align:center;background:#143b38;color:#fff;border-radius:12px;padding:26px 8px}
+.hub svg{color:#9ee4cb;margin:0 auto 14px}
+.hub strong{font-size:21px}
+.hub small{font-size:14px;color:#b0d6ce;margin-top:8px}
+.hub code,code{font:15px/1.6 Consolas,monospace;overflow-wrap:anywhere}
+.ports{padding:18px;background:#f9fbfa;border-radius:12px;border:1px solid var(--line)}
+.ports>small{color:var(--quiet);margin:2px 0 18px}
+.port{display:flex;align-items:center;justify-content:space-between;padding:13px 0;gap:8px;border-top:1px solid var(--line);font-size:16px}
+.port:last-child{padding-bottom:4px}
+.allow,.deny{font-weight:600;font-size:15px;color:var(--teal)}
+.deny{color:var(--bad)}
+.result{border-left:4px solid var(--teal);background:var(--pale);margin-top:24px;padding:14px 20px;border-radius:3px 9px 9px 3px;font-size:17px}
+.tools{justify-content:space-between;gap:14px;flex-wrap:wrap}
+.choice{gap:8px}
+.facts{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;padding:18px 0 24px}
+.facts div{border-right:1px solid var(--line);padding-left:10px}
+.facts div:first-child{padding-left:0}
+.facts div:last-child{border:0}
+.facts small{color:var(--quiet);font-size:15px}
+.facts b{display:block;font-size:clamp(19px,2.3vw,30px);font-weight:650;font-variant-numeric:tabular-nums}
+.controls{gap:15px;margin:8px 0}
+.controls button{padding:7px 15px}
+input[type=range]{flex:1;min-width:0;accent-color:var(--teal);height:30px}
+.record{background:#f3f7f5;border-radius:12px;padding:18px 22px}
+.record b{color:var(--teal)}
+.record p{margin:5px 0}
+#stamp{font:600 18px/1.5 Consolas,"Microsoft YaHei",sans-serif}
+#phase{color:var(--quiet)}
+#explain{margin-top:20px}
+@media(min-width:951px) and (max-height:800px){
+ .bar{min-height:66px}section{padding:20px 0 14px}h1{font-size:32px}
+ .box{margin-top:18px;padding:25px}.data{margin-top:20px;padding-top:18px}
+ .tile{padding:18px 8px 14px}.foot{margin-top:12px}pre{padding:16px 20px}
+}
+@media(max-width:950px){
+ .bar{padding:12px 0}nav{order:3;width:100%}nav button{flex:1;font-size:15px;padding:9px 4px}
+ .link{font-size:13px;padding:2px}.tile b,.zones b{font-size:16px}.tile small{font-size:12px}.data{gap:16px}
+ .diagram{grid-template-columns:1fr .45fr .92fr .45fr 1.25fr}.zones button{padding:8px}
+ .ports{padding:12px}.facts{gap:6px}.facts div{padding-left:5px}
+}
+@media(max-width:740px){
+ .brand{font-size:17px}.barlink{font-size:14px}.brand svg{width:34px;height:34px}
+ .data,.diagram{display:flex;flex-direction:column;align-items:stretch}
+ .flow,.zones{grid-template-columns:repeat(2,1fr);gap:10px}.flow .link{display:none}
+ .tile{padding:18px 3px 12px}.tile svg{width:31px;height:31px;margin-bottom:5px}
+ .diagram .link{flex-direction:row;justify-content:center;height:44px}
+ .diagram .link svg{width:30px;transform:rotate(90deg)}
+ .hub{padding:12px}.hub svg{display:none}.hub small,.hub code,.hub strong{display:inline;margin:0 3px;font-size:14px}
+ .facts{grid-template-columns:repeat(2,1fr);padding:15px 0;row-gap:14px}.facts div{border:0;padding:0}
+ .facts div:last-child{grid-column:1/-1}.box{margin-top:16px}.record{padding:14px}
+ .lead,.result{font-size:15px}.controls{gap:6px}.controls button{font-size:14px;padding:7px 10px}
+ .data{margin-top:18px;padding-top:16px}pre{font-size:13px;padding:15px}
+ .result{margin-top:16px}.choice button{padding:9px 11px}
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<symbol id="house" viewBox="0 0 24 24"><path d="m2 9 10-6 10 6v12H2zM6 21V11h12v10M6 15h12M6 18h12"/></symbol>
+<symbol id="sensor" viewBox="0 0 24 24"><path d="M9 13V5a3 3 0 0 0-6 0v8a5 5 0 1 0 6 0Z M6 8v9 M14 5h7m-7 4h4M18 12c0 0-3.5 4-3.5 6a3.5 3.5 0 1 0 7 0C21.5 16 18 12 18 12Z"/></symbol>
+<symbol id="broker" viewBox="0 0 24 24"><rect x="2" y="8" width="7" height="8" rx="2"/><rect x="16" y="2" width="6" height="6" rx="2"/><rect x="16" y="16" width="6" height="6" rx="2"/><path d="M9 12h3m4-7h-4v14h4"/></symbol>
+<symbol id="db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5M3 12a9 3 0 0 0 18 0"/></symbol>
+<symbol id="browser" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="15" rx="2"/><path d="M12 18v3m-4 0h8M5 13l5-5 4 4 5-5"/></symbol>
+<symbol id="router" viewBox="0 0 24 24"><rect x="2" y="12" width="20" height="9" rx="2"/><path d="M5 12V4m14 8V4M6 16.5h1m3 0h1m4 0h3M9 5q3-3 6 0m-5 3q2-2 4 0"/></symbol>
+<symbol id="arrow" viewBox="0 0 70 14" preserveAspectRatio="none"><path d="M1 7h67m-6-5 6 5-6 5"/></symbol>
+</svg>
+<header><div class="bar">
+<div class="brand"><svg aria-hidden="true"><use href="#house"/></svg>仓库网络与环境监测</div>
+<nav aria-label="内容"><button data-page="flow">采集流程</button><button data-page="network">分区访问</button><button data-page="faults">故障回放</button></nav>
+<a class="barlink" href="http://127.0.0.1:18080/" target="_blank" rel="noopener">实时看板<svg viewBox="0 0 20 20"><path d="M4 16 16 4M5 4h11v11"/></svg></a>
+</div></header>
+<main>
+<section id="flow">
+<h1>温湿度数据流向</h1>
+<p class="lead">模拟采集器每 5 秒上报一次。后台校验并保存读数，浏览器定时刷新看板。</p>
+<div class="box">
+<div class="flow">
+<button class="tile" data-step="0"><em>01</em><svg><use href="#sensor"/></svg><b>模拟采集器</b><small>cabinet-01</small></button>
+<div class="link"><span>发布</span><svg><use href="#arrow"/></svg><small>IoT 网</small></div>
+<button class="tile" data-step="1"><em>02</em><svg><use href="#broker"/></svg><b>消息服务</b><small>Mosquitto · 1883</small></button>
+<div class="link"><span>订阅投递</span><svg><use href="#arrow"/></svg><small>应用网</small></div>
+<button class="tile" data-step="2"><em>03</em><svg><use href="#db"/></svg><b>校验与入库</b><small>Python + SQLite</small></button>
+<div class="link"><span>HTTP 响应</span><svg><use href="#arrow"/></svg><small>18080</small></div>
+<button class="tile" data-step="3"><em>04</em><svg><use href="#browser"/></svg><b>浏览器看板</b><small>状态 · 告警 · 趋势</small></button>
+</div>
+<div class="data" aria-live="polite">
+<div><span class="tag" id="label"></span><h2 id="topic"></h2><p id="desc"></p><code id="file"></code></div>
+<pre id="example"></pre>
+</div></div>
+<div class="foot"><span>Docker Compose · 采集器和看板各接一张网，消息服务同时接入两张网。</span><span>采样间隔 5 秒　过期阈值 20 秒</span></div>
+</section>
+<section id="network" hidden>
+<h1>分区访问规则</h1>
+<p class="lead">OpenWrt 在不同网段之间转发数据，防火墙根据来源、目标地址和端口决定是否放行。</p>
+<div class="box">
+<div class="diagram">
+<div class="zones" aria-label="选择流量来源">
+<button data-zone="office"><b>办公终端</b><small>192.168.10.100</small></button>
+<button data-zone="iot"><b>IoT 采集器</b><small>192.168.20.100</small></button>
+<button data-zone="vpn"><b>广州运维端</b><small>10.89.0.1</small></button>
+<button data-zone="wan"><b>WAN 直连</b><small>192.168.200.254</small></button>
+</div>
+<div class="link"><span id="path"></span><svg><use href="#arrow"/></svg></div>
+<div class="hub"><svg><use href="#router"/></svg><strong>OpenWrt</strong><small>入站接口</small><code id="gateway"></code><small>服务区网关</small><code>192.168.30.1</code></div>
+<div class="link"><span>转发策略</span><svg><use href="#arrow"/></svg></div>
+<div class="ports"><h2>服务主机</h2><small>192.168.30.10</small>
+<div class="port">看板 · 8080<b data-port="8080"></b></div>
+<div class="port">MQTT · 1883<b data-port="1883"></b></div>
+<div class="port">SSH · 22<b data-port="22"></b></div>
+</div></div>
+<p class="result" id="policy" aria-live="polite"></p>
+</div>
+<div class="foot"><span>办公区与 IoT 区双向隔离　·　服务端口使用 TCP　·　WireGuard 使用 UDP 51830</span><span>VMware / OpenWrt 25.12.6</span></div>
+</section>
+<section id="faults" hidden>
+<div class="tools">
+<h1>故障对比</h1>
+<div class="choice"><button data-case="wan">断开 WAN</button><button data-case="broker">停止 MQTT 服务</button></div>
+</div>
+<p class="lead">虚拟仓库验收记录 · 2026-11-19　拖动时间轴查看办公终端的观测结果。</p>
+<div class="box">
+<div class="tools"><strong id="stamp"></strong><span id="phase"></span></div>
+<div class="facts" aria-live="polite">
+<div><small>办公网页</small><b id="http"></b></div><div><small>消息订阅</small><b id="mqtt"></b></div>
+<div><small>最新序号</small><b id="seq"></b></div><div><small>采样状态</small><b id="sample"></b></div>
+<div><small>最新温度</small><b id="temp"></b></div>
+</div>
+<div class="controls"><button id="prev">上一条</button><input id="slider" type="range" aria-label="选择观测记录" step="1" min="0"><button id="next">下一条</button></div>
+<div class="record"><b>广州端观测</b><p id="remote"></p></div>
+<div id="explain" class="result"></div>
+</div>
+<div class="foot"><span id="source"></span><span id="check"></span></div>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+function select(group, value) {
+  document.querySelectorAll('[data-' + group + ']').forEach(el => {
+    el.setAttribute('aria-pressed', String(el.dataset[group] === String(value)));
+  });
+}
+const details = [
+  ['采样消息示例','采集器把读数打包成 JSON','每次启动生成一个 boot_id。每采一组，序号 seq 加一。设备重启后序号重新计数，启动号用来区分两段记录。','tools/publish_sensor.py',
+   '{\n  "device_id": "cabinet-01",\n  "boot_id": "5a5beefb91244a12a3a938bd29dab834",\n  "seq": 42,\n  "temperature_c": 24.5,\n  "humidity_pct": 48.2\n}'],
+  ['消息分发','发布者和订阅者通过主题联系','采集器把读数发给 Mosquitto。看板服务提前订阅同一个主题。消息服务核对账号权限，再将读数送到订阅端。','server/broker/acl',
+   '主题  warehouse/cabinet-01/telemetry\n\ncabinet-01          发布 · 写入主题\nwarehouse-dashboard 订阅 · 读取主题\n\n容器内 MQTT 1883   本机映射 11883'],
+  ['数据处理','通过校验后再更新看板','服务端检查设备编号、序号及温湿度。重复消息不重复写入。每次成功提交后，服务端更新最新读数和接收时间。','server/app/state.py · TelemetryService.ingest',
+   '去重依据  设备号 + 启动号 + 序号\n湿度范围  0 至 100 %RH\n\n最新有效读数  →  在线状态\nSQLite 历史   →  趋势图与 CSV'],
+  ['状态判断','把网页、订阅和读数分开看','浏览器每 2 秒读取最新状态。连续 20 秒收不到有效新数据，采样状态变为过期。消息订阅和数据写入各自显示状态。','server/app/main.py · server/app/static/dashboard.js',
+   'GET /api/status    最新读数和序号\nGET /api/health    订阅、采样、入库\nGET /api/history   历史读数\nGET /api/events    事件与恢复时间\n\n本机 18080  →  看板容器 8080']
+];
+function step(id) {
+  select('step', id);
+  ['label','topic','desc','file','example'].forEach((key,i)=>$(key).textContent=details[id][i]);
+}
+const access={
+  office:['办公区','192.168.10.1',[8080],'办公人员通过网页查读数、看趋势。办公终端不能直连 MQTT 或登录服务主机。'],
+  iot:['采集区','192.168.20.1',[1883],'采集器向消息服务上报数据。OpenWrt 控制访问端口，Mosquitto 再按设备账号和主题授权。'],
+  vpn:['WireGuard','10.89.0.2',[8080,22],'广州运维端经加密隧道查看网页和登录 SSH。服务主机使用公钥验证登录身份。'],
+  wan:['VMnet8','192.168.200.50',[],'从 WAN 直接访问服务区，三个端口均被拒绝。验收时同时核对来源、目标监听和防火墙计数增量。']
+};
+function zone(id) {
+  select('zone',id);
+  const [path,gateway,ports,policy]=access[id];
+  $('path').textContent=path;
+  $('gateway').textContent=gateway;
+  $('policy').textContent=policy;
+  document.querySelectorAll('[data-port]').forEach(el=>{
+    const allow=ports.includes(Number(el.dataset.port));
+    el.textContent=allow?'✓ 允许':'× 拒绝';
+    el.className=allow?'allow':'deny';
+  });
+}
+// 按本地观测顺序摘录阶段、秒数、HTTP 状态、订阅状态、序号、新鲜度和温度。
+const traces={
+  wan:[["baseline_progression",null,200,true,141,"online",24.53],["fault",1.55,200,true,142,"online",24.15],["fault",7.86,200,true,143,"online",23.75],["fault",14.06,200,true,144,"online",23.38],["fault",20.28,200,true,145,"online",23.08],["fault",26.59,200,true,147,"online",22.8],["fault",28.31,200,true,147,"online",22.8],["recovery",34.27,200,true,148,"online",22.86]],
+  broker:[["baseline_progression",null,200,true,174,"online",25.08],["fault",1.33,200,false,175,"online",25.19],["fault",7.64,200,false,175,"online",25.19],["fault",13.95,200,false,175,"online",25.19],["fault",20.17,200,false,175,"stale",25.19],["fault",26.48,200,false,175,"stale",25.19],["fault",28.31,200,false,175,"stale",25.19],["recovery",32.48,200,false,175,"stale",25.19],["recovery",38.84,200,true,2,"online",24.39]]
+};
+let scenario;
+function showPoint() {
+  const rows=traces[scenario], i=Number($('slider').value);
+  const [stage,seconds,status,mqtt,seq,fresh,temp]=rows[i];
+  const wan=scenario==='wan';
+  $('stamp').textContent=seconds===null?'中断前':'T + '+seconds.toFixed(2)+' s';
+  $('phase').textContent=({baseline_progression:'中断前',fault:'中断期间',recovery:'恢复阶段'})[stage]+' · 第 '+(i+1)+' / '+rows.length+' 次观测';
+  $('http').textContent='HTTP '+status;
+  $('mqtt').textContent=mqtt?'已订阅':'订阅中断';
+  $('mqtt').className=mqtt?'allow':'deny';
+  $('seq').textContent=seq;
+  $('sample').textContent=fresh==='online'?'新鲜':'已过期';
+  $('sample').className=fresh==='online'?'allow':'deny';
+  $('temp').textContent=temp.toFixed(2)+' °C';
+  $('prev').disabled=i===0;
+  $('next').disabled=i===rows.length-1;
+  $('explain').textContent = seconds===null
+    ? '中断前网页可访问、订阅正常。先记下当前序号，再向右拖动时间轴。'
+    : stage==='recovery'
+    ? (mqtt?(wan?'WAN 恢复后，本地读数继续更新，广州端也读到了序号 148。':'发布器重新连接，已收到新会话的第 2 条读数。'):'已发出恢复命令，此时订阅仍中断。再往后看一条。')
+    : wan
+    ? '采集器和办公电脑都通过仓库内网访问服务主机。外网中断期间，广州端失联，办公网页仍能打开，采样序号从 142 增至 147。'
+    : fresh==='online'
+    ? '订阅已经中断，最后一条读数还在 20 秒有效期内。继续往后看序号和采样状态。'
+    : '序号停在 175。网页仍能返回记录，但新读数没有到达。检查消息服务和采集链路。';
+}
+function fault(id) {
+  scenario=id;
+  select('case',id);
+  const wan=id==='wan';
+  $('slider').max=traces[id].length-1;
+  $('slider').value=4;
+  $('remote').textContent=wan
+    ? '中断前 HTTP 200　→　32.44 秒时连接失败　→　34.84 秒时恢复 HTTP 200，读到序号 148。'
+    : '28.47 秒时网页返回 HTTP 200，29 秒时 SSH 身份检查通过。39 秒时网页读到新序号 2。';
+  $('source').textContent='数据来源　evidence/virtual-'+(wan?'wan-disconnect':'broker-stop')+'.json';
+  $('check').textContent=(wan?'14':'13')+' 项检查通过 · 已核对恢复状态';
+  showPoint();
+}
+function page() {
+  const id=['network','faults'].includes(location.hash.slice(1))?location.hash.slice(1):'flow';
+  select('page',id);
+  document.querySelectorAll('main section').forEach(el=>el.hidden=el.id!==id);
+}
+document.querySelectorAll('button[data-page]').forEach(el=>el.onclick=()=>location.hash=el.dataset.page);
+document.querySelectorAll('button[data-step]').forEach(el=>el.onclick=()=>step(el.dataset.step));
+document.querySelectorAll('button[data-zone]').forEach(el=>el.onclick=()=>zone(el.dataset.zone));
+document.querySelectorAll('button[data-case]').forEach(el=>el.onclick=()=>fault(el.dataset.case));
+$('slider').oninput=showPoint;
+$('prev').onclick=()=>{$('slider').stepDown();showPoint()};
+$('next').onclick=()=>{$('slider').stepUp();showPoint()};
+window.addEventListener('hashchange',page);
+step(0);zone('office');fault('wan');page();
+</script>
+</body>
+</html>

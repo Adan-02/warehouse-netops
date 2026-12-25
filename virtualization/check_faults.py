@@ -1,9 +1,6 @@
-"""Real COM1-driven fault checks for this isolated VMware lab.
+"""Test VMware broker and WAN failures over COM1.
 
-Run explicitly: this entry point stops only the lab broker, or takes down only
-the lab router's WAN. A successful live baseline is required before injection.
-The finally block always attempts the matching recovery action. Unit tests use
-fake consoles and clocks and are not evidence that a live fault was exercised.
+Check the baseline before injection and attempt recovery in the finally block.
 """
 from __future__ import annotations
 
@@ -11,6 +8,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -33,6 +31,39 @@ except ImportError:
 def http_script(prefix,source_ip,handshake=False):
     """Compatibility wrapper retaining the existing test override points."""
     return _probes.http_script(prefix,source_ip,handshake,service_ip=SERVICE_IP,service_port=SERVICE_PORT)
+
+
+def sample_position(sample, boot_id, source_ip=OFFICE_IP):
+    """Only compare committed readings from this VM deployment and publisher boot."""
+    data = sample.get("data", {})
+    if (not isinstance(data, dict) or not online(sample, source_ip)
+            or data.get("scene") != "legacy" or data.get("instance_id") is not None
+            or data.get("storage_state") != "healthy"
+            or not isinstance(boot_id, str) or not re.fullmatch("[0-9a-f]{32}", boot_id)
+            or data.get("boot_id") != boot_id):
+        return None
+    try:
+        seen = datetime.fromisoformat(data.get("last_seen_at"))
+    except (TypeError, ValueError):
+        return None
+    return (data["seq"], seen) if seen.tzinfo is not None else None
+
+
+def sampling_issue(window, *, baseline=None):
+    """Repeated polls may see the same row. Only growth inside the window counts."""
+    stream = [baseline, *window] if baseline is not None else window
+    boot_id = stream[0]["data"].get("boot_id")
+    previous = None
+    for row in stream:
+        current = sample_position(row, boot_id)
+        if current is None:
+            return "missing_or_inconsistent_sample_evidence"
+        if previous is not None and current != previous and not (current[0] > previous[0] and current[1] > previous[1]):
+            return "inconsistent_sequence_or_receipt_time"
+        previous = current
+    if window[-1]["data"]["seq"] == window[0]["data"]["seq"]:
+        return "no_progress_in_window"
+    return None
 
 
 class FaultRunner:
@@ -70,14 +101,11 @@ class FaultRunner:
             raise ValueError("Recovery deadline must be 15 to 180 seconds")
         report = {
             "observed_at": datetime.now(timezone.utc).isoformat(), "phase": phase,
-            "scope": "VMware wired virtual zones; COM1-driven real fault check",
+            "scope": "VMware COM1",
             "cloud_enabled": self.cloud_factory is not None,
             "us_accessed": False, "checks": [], "samples": [], "actions": [],
             "restoration": {"required": False, "attempted": False, "verified": False},
-            "not_verified": ["physical Wi-Fi and ESP32", "authenticated MQTT identity is a separate check"],
         }
-        if self.cloud_factory is None:
-            report["not_verified"].append("Guangzhou/WireGuard path")
         fault_started = None
         restore_needed = False
 
@@ -100,7 +128,7 @@ class FaultRunner:
             baseline = self.baseline()
             report["baseline"] = baseline
             add("live_access_matrix_prerequisite", baseline.get("passed") is True, {"status": baseline.get("status")}, inconclusive=True)
-            if not baseline.get("passed"):
+            if baseline.get("passed") is not True:
                 return self.finish(report)
             self.command("iot", "systemctl is-active --quiet warehouse-sensor-sim")
             initial = local("baseline")
@@ -109,13 +137,15 @@ class FaultRunner:
                 return self.finish(report)
             self.sleep(6)
             before = local("baseline_progression")
-            growing = online(before) and before["data"]["seq"] > initial["data"]["seq"]
-            add("baseline_sampling_progresses", growing, {"seq_before": initial["data"]["seq"], "seq_after": before.get("data", {}).get("seq")}, inconclusive=True)
-            if not growing:
+            issue = sampling_issue([initial, before])
+            add("baseline_sampling_progresses", issue is None, {"seq_before": initial["data"]["seq"],
+                "seq_after": before.get("data", {}).get("seq"), "reason": issue}, inconclusive=True)
+            if issue:
                 return self.finish(report)
+            boot_id = before["data"]["boot_id"]
             if self.cloud_factory is not None:
                 cloud_before = cloud("baseline")
-                ready = online(cloud_before, CLOUD_IP) and recent_handshake(cloud_before)
+                ready = sample_position(cloud_before, boot_id, CLOUD_IP) is not None and recent_handshake(cloud_before)
                 add("baseline_guangzhou_http_and_handshake", ready, cloud_before, inconclusive=True)
                 if not ready:
                     return self.finish(report)
@@ -143,18 +173,19 @@ class FaultRunner:
                 action, role = "ifdown wan", "router"
             report["actions"].append({"role": role, "command": action, "purpose": "inject"})
             self.command(role, action, timeout=90)
-            fault_started = self.monotonic()
             self.progress("Fault injected; observing local service and telemetry")
             if phase == "wan-disconnect":
                 state = self.wan_state()
-                add("wan_down_confirmed", state["up"] is False, state)
+                started_down = state["up"] is False and state.get("pending") is not True
+                add("wan_down_confirmed", started_down, state)
+            fault_started = self.monotonic()
             during = []
-            cloud_during = []
             while True:
                 during.append(local("fault"))
-                if self.monotonic() - fault_started >= hold_seconds:
+                remaining = hold_seconds - (self.monotonic() - fault_started)
+                if remaining <= 0:
                     break
-                self.sleep(min(5, hold_seconds - (self.monotonic() - fault_started)))
+                self.sleep(min(5, remaining))
             duration = self.monotonic() - fault_started
             report["fault_observation_seconds"] = round(duration, 2)
             add("fault_held_at_least_25_seconds", duration >= 25, {"seconds": round(duration, 2)})
@@ -166,21 +197,28 @@ class FaultRunner:
                 degraded = web_alive(last) and data.get("broker_connected") is False and data.get("data_status") == "stale" and isinstance(age, (int, float)) and age >= 20
                 add("broker_fault_is_disconnected_and_stale", degraded, last)
             else:
-                continuous = all(online(row) for row in during)
-                advancing = continuous and last["data"]["seq"] > before["data"]["seq"]
-                add("local_sampling_survives_wan_loss", advancing, {"samples_online": continuous, "seq_before": before["data"]["seq"], "seq_after": last.get("data", {}).get("seq")})
+                state = self.wan_state()
+                ended_down = state["up"] is False and state.get("pending") is not True
+                add("wan_down_at_window_end", ended_down, state)
+                issue = sampling_issue(during, baseline=before) if started_down and ended_down else "wan_down_not_confirmed"
+                add("local_sampling_survives_wan_loss", issue is None, {
+                    "samples_online": all(online(row) for row in during),
+                    "seq_before": during[0].get("data", {}).get("seq"),
+                    "seq_after": last.get("data", {}).get("seq"), "reason": issue})
             if self.cloud_factory is not None:
-                cloud_during.append(cloud("fault"))
+                remote = cloud("fault")
                 if phase == "broker-stop":
-                    add("guangzhou_web_survives_broker_stop", all(web_alive(row, CLOUD_IP) and recent_handshake(row) for row in cloud_during), cloud_during[-1])
+                    add("guangzhou_web_survives_broker_stop", web_alive(remote, CLOUD_IP) and recent_handshake(remote), remote)
                     ssh_during = self.cloud_ssh_probe()
                     report['samples'].append({'stage':'fault','elapsed_seconds':round(self.monotonic()-fault_started,2),'guangzhou_ssh':ssh_during})
                     add('guangzhou_pinned_key_ssh_survives_broker_stop',ssh_identity_verified(ssh_during),ssh_during)
                 else:
-                    remote_lost = all(row.get("source_ip") == CLOUD_IP and row.get("connected") is False and row.get("status") is None and row.get("error_type") in ("TimeoutError", "ConnectionRefusedError", "OSError") for row in cloud_during)
-                    add("guangzhou_web_lost_with_wan", remote_lost, cloud_during[-1])
+                    remote_lost = (started_down and ended_down and remote.get("source_ip") == CLOUD_IP
+                        and remote.get("connected") is False and remote.get("status") is None
+                        and remote.get("error_type") in ("TimeoutError", "ConnectionRefusedError", "OSError"))
+                    add("guangzhou_web_lost_with_wan", remote_lost, remote)
         except (Exception, KeyboardInterrupt) as error:
-            add("fault_check_execution", False, {"error_type": type(error).__name__, "detail": str(error) if isinstance(error, ProtocolError) else "See the indicated local console; arbitrary error text is not exported."})
+            add("fault_check_execution", False, {"error_type": type(error).__name__, "detail": str(error) if isinstance(error, ProtocolError) else "See the indicated local console."})
         finally:
             if restore_needed:
                 report["restoration"]["attempted"] = True
@@ -200,20 +238,20 @@ class FaultRunner:
                 add("restore_command_completed", restored, {"role": role})
                 if restored:
                     end = self.monotonic() + recovery_seconds
-                    local_recovered = False
-                    cloud_recovered = self.cloud_factory is None
-                    wan_recovered = phase != "wan-disconnect"
-                    recovery_samples = []
                     while True:
+                        # A later probe can raise. Never carry a partial success into the next round.
+                        sample = {}
+                        local_recovered = False
+                        cloud_recovered = self.cloud_factory is None
+                        wan_recovered = phase != "wan-disconnect"
                         try:
                             sample = local("recovery")
-                            local_recovered = online(sample)
-                            recovery_samples.append(sample)
+                            local_recovered = sample_position(sample, boot_id) is not None
                             if phase == "wan-disconnect":
                                 wan_recovered = self.wan_state()["up"] is True
                             if self.cloud_factory is not None:
                                 remote = cloud("recovery")
-                                cloud_recovered = online(remote, CLOUD_IP) and recent_handshake(remote)
+                                cloud_recovered = sample_position(remote, boot_id, CLOUD_IP) is not None and recent_handshake(remote)
                         except (Exception, KeyboardInterrupt) as error:
                             report["restoration"].setdefault("probe_errors", []).append({"error_type": type(error).__name__})
                         if local_recovered and cloud_recovered and wan_recovered:
@@ -222,7 +260,7 @@ class FaultRunner:
                         if remaining <= 0:
                             break
                         self.sleep(min(5, remaining))
-                    add("restored_local_sampling_online", local_recovered, recovery_samples[-1] if recovery_samples else {})
+                    add("restored_local_sampling_online", local_recovered, sample)
                     if phase == "wan-disconnect":
                         add("restored_wan_up", wan_recovered)
                     if self.cloud_factory is not None:
@@ -241,7 +279,7 @@ class FaultRunner:
 
 
 def main(argv=None, *, console_factory=None, cloud_factory=None):
-    parser = argparse.ArgumentParser(description="故障注入并自动恢复：仅实验 Broker 或 OpenWrt WAN")
+    parser = argparse.ArgumentParser(description="测试 Broker 或 OpenWrt WAN 中断与自动恢复")
     parser.add_argument("--phase", required=True, choices=("broker-stop", "wan-disconnect"))
     parser.add_argument("--guangzhou", action="store_true", help="额外通过已钉住的广州管理 SSH 验证独立 WG 路径")
     parser.add_argument("--hold-seconds", type=float, default=27)

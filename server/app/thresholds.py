@@ -18,13 +18,14 @@ class ThresholdDecision:
 
 
 def sampling_interrupted(previous_received_at, received_at, offline_after_seconds):
-    """A missing interval cannot count as continuously observed evidence."""
+    """Compare monotonic receipt times, never UTC or a rounded display age."""
     return previous_received_at is not None and received_at - previous_received_at >= offline_after_seconds
 
 
 def evaluate_threshold(*, value, direction, limits, active, pending, sample_fresh,
                        now_monotonic, now_utc, trigger_seconds, recovery_seconds,
                        sample_gap=False):
+    """Both timestamps belong to one new sample. A timer tick is not a sample."""
     if not sample_fresh or value is None:
         return ThresholdDecision('reset')
 

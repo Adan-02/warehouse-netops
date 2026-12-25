@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import http.client
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ import time
 
 from .common import MAX_SNAPSHOT_BYTES, atomic_json, component, iso_time, parse_time, private_config, validate_snapshot
 from .paths import OBSERVATIONS_DIR, directory, observer_id, observer_paths
-from .webhook import NotificationState
+from .webhook import EventCursorMismatch, NotificationState
 
 ROUTER = '192.168.30.1'
 SERVICE = '192.168.30.10'
@@ -60,6 +61,41 @@ def ssh_arguments(config, *, report=False):
     return snapshot_report_ssh(config) if report else router_observation_ssh(config)
 
 
+def _denied_packets(text, role):
+    """Only a measured fw4 counter can establish a zero for this zone."""
+    try:
+        nft = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    items = nft.get('nftables') if isinstance(nft, dict) else None
+    if not isinstance(items, list):
+        return None
+    counts = []
+    for item in items:
+        rule = item.get('rule') if isinstance(item, dict) else None
+        if not isinstance(rule, dict) or rule.get('chain') != 'forward_'+role:
+            continue
+        if rule.get('family', 'inet') != 'inet' or rule.get('table', 'fw4') != 'fw4':
+            continue
+        # Older transcripts use the same unqualified name in each zone.
+        comment = rule.get('comment')
+        if not isinstance(comment, str) or comment.removeprefix('!fw4: ') not in (
+                f'Warehouse-{role}-forward-deny', 'Warehouse-forward-deny'):
+            continue
+        expressions = rule.get('expr')
+        if not isinstance(expressions, list):
+            return None
+        counters = [e['counter'] for e in expressions if isinstance(e, dict) and 'counter' in e]
+        if not counters:
+            return None
+        for counter in counters:
+            packets = counter.get('packets') if isinstance(counter, dict) else None
+            if type(packets) is not int or not 0 <= packets < 2**64:
+                return None
+            counts.append(packets)
+    return sum(counts) if counts else None
+
+
 def parse_router(text, expected_peer, now=None):
     now = time.time() if now is None else now
     names = ('WAN', 'ROUTES', 'HANDSHAKES', 'COUNTERS_OFFICE', 'COUNTERS_IOT', 'COUNTERS_WAN')
@@ -83,18 +119,21 @@ def parse_router(text, expected_peer, now=None):
     wan = json.loads(sections['WAN'])
     if not isinstance(wan,dict): raise ValueError('Router WAN observation is invalid')
     routes = sections['ROUTES'].splitlines()
-    defaults = [line for line in routes if line.startswith('default ')]
-    route_present = any(re.search(r'\bdev\s+eth0(?:\s|$)', row) for row in defaults)
-    counters = {}
-    for role in ('OFFICE','IOT','WAN'):
-        nft = json.loads(sections['COUNTERS_'+role])
-        packets = 0
-        for item in nft.get('nftables', []):
-            rule = item.get('rule', {})
-            if rule.get('chain') == 'forward_'+role.lower() and 'forward-deny' in rule.get('comment',''):
-                for expr in rule.get('expr',[]):
-                    packets += expr.get('counter',{}).get('packets',0)
-        counters[role.lower()+'_denied_packets'] = packets
+    # netifd can report a logical PPP or VLAN instead of the physical port.
+    interface = wan.get('l3_device')
+    if not isinstance(interface, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,15}', interface):
+        interface = None
+    defaults = {match[1] for line in routes
+                if (match := re.match(r'default\s+.*?\bdev\s+(\S+)', line))}
+    route_present = interface in defaults if interface else None
+    if wan.get('up') is False:
+        wan_state = 'unhealthy'
+    elif wan.get('up') is not True or not interface:
+        wan_state = 'unknown'
+    else:
+        wan_state = 'healthy' if route_present else 'unhealthy'
+    counters = {role+'_denied_packets': _denied_packets(sections['COUNTERS_'+role.upper()], role)
+                for role in ('office', 'iot', 'wan')}
     entries = [line.split() for line in sections['HANDSHAKES'].splitlines() if line.strip()]
     matched = len(entries)==1 and len(entries[0])==2 and entries[0][0]==expected_peer
     stamp = int(entries[0][1]) if matched else 0
@@ -102,8 +141,9 @@ def parse_router(text, expected_peer, now=None):
     vpn_route = any(re.match(r'10\.89\.0\.1(?:/32)?\s+dev\s+wg_warehouse(?:\s|$)', line) for line in routes)
     at = iso_time(now)
     return {'schema_version':1,'observer_id':'site','observed_at':at,'components':{
-        'wan':component('healthy' if wan.get('up') is True and route_present else 'unhealthy',
-            {'interface_up':wan.get('up') is True,'default_route_present':route_present,'counters':counters},at),
+        'wan':component(wan_state,
+            {'interface_up':wan.get('up') if type(wan.get('up')) is bool else None,
+             'l3_device':interface,'default_route_present':route_present,'counters':counters},at),
         'wireguard':component('healthy' if matched and recent and vpn_route else 'unhealthy',
             {'expected_peer_matches':matched,'latest_handshake_epoch':stamp,'handshake_age_seconds':round(now-stamp,2) if stamp else None,'peer_route_present':vpn_route},at)}}
 
@@ -224,6 +264,21 @@ def sync_event_changes(store, webhook, getter):
     return True, 200
 
 
+def event_baseline(config, expected=None, *, getter=http_get):
+    """Inspect, or acknowledge a specific blocked cursor. Never dispatch here."""
+    path = Path(observer_paths(config).private_dir)/'outbox.sqlite3'
+    webhook = config.get('webhook', {})
+    if not path.is_file():
+        raise ValueError('No existing notification state')
+    with closing(NotificationState(path, read_only=expected is None)) as store:
+        if not store.initialized(webhook):
+            raise ValueError('No matching enabled destination')
+        page = getter('/api/event-changes?after_id=0&limit=1')
+        if page.get('status') != 200:
+            raise ValueError('No verified baseline available')
+        return store.review_baseline(page['data'], webhook, expected)
+
+
 def dispatch_notifications(store, webhook, sender):
     return store.dispatch(webhook, **({'sender': sender} if sender else {}))
 
@@ -286,6 +341,8 @@ def guangzhou_once(config, *, runner=run_command, getter=http_get, clock=time.ti
                         result['event_poll_status'] = status
                     stage('event_sync', 'healthy' if accepted else 'unhealthy',
                         'synchronized' if accepted else 'event_http_not_200')
+                except EventCursorMismatch:
+                    stage('event_sync', 'unhealthy', 'event_cursor_mismatch')
                 except Exception as error:
                     result['event_poll_error_type'] = type(error).__name__
                     stage('event_sync', 'unhealthy', 'event_sync_failed')
@@ -324,11 +381,20 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('role',choices=('site','guangzhou','cloud'))
     parser.add_argument('--config',required=True)
-    parser.add_argument('--once',action='store_true',help='One timer invocation (also the default)')
+    action=parser.add_mutually_exclusive_group()
+    action.add_argument('--once',action='store_true',help='One timer invocation (also the default)')
+    action.add_argument('--inspect-event-baseline',action='store_true',help='Compare the outbox cursor with the site')
+    action.add_argument('--accept-event-baseline',metavar='REVIEW_ID',
+                        help='Acknowledge a reviewed gap without replaying or dispatching notifications')
     args=parser.parse_args()
     try:
         config=private_config(args.config)
         location = observer_id(args.role)
+        if args.inspect_event_baseline or args.accept_event_baseline is not None:
+            if location != 'guangzhou':
+                raise ValueError('Event synchronization is only available on the remote observer')
+            print(json.dumps(event_baseline(config, args.accept_event_baseline)))
+            return 0
         if location == 'site':
             result = site_once(config)
             status_path = Path(observer_paths(config).observations_dir)/'site-status.json'

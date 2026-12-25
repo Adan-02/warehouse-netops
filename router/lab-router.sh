@@ -4,7 +4,9 @@ set -eu
 umask 077
 
 STAGES=/root/warehouse-netops-stages
-ACTIVE=/tmp/warehouse-netops-active
+JOURNAL=/etc/warehouse-netops-guard
+ACTIVE=$JOURNAL/active
+LEGACY=/tmp/warehouse-netops-active
 CONFIGS='network wireless dhcp firewall'
 
 die() { printf '%s\n' "ERROR: $*" >&2; exit 1; }
@@ -16,13 +18,32 @@ delete() { u -q delete "$1" 2>/dev/null || :; }
 check_stage() {
     [ -d "$1" ] || die 'Stage directory not found'
     stage=$(readlink -f "$1")
-    case "$stage" in "$STAGES"/*) ;; *) die "Stage must be beneath $STAGES" ;; esac
-    [ -f "$stage/.prepared" ] || die 'Stage is incomplete'
-    [ -f "$stage/lab-router.sh" ] || die 'Stage lacks rollback program'
+    [ "$(dirname "$stage")" = "$STAGES" ] || die "Stage must be beneath $STAGES"
+    # A v1 rollback script must never recognize a v2 stage.
+    [ ! -e "$stage/.prepared" ] && [ -f "$stage/state" ] && [ -f "$stage/files.sha256" ] ||
+        die 'Incomplete or legacy stage. Keep its backup and prepare a new stage.'
+    state=$(cat "$stage/state")
 }
 
+manifest() (
+    cd "$stage"
+    for name in $CONFIGS; do
+        sha256sum "backup/$name" "config/$name" || exit 1
+    done
+)
+
+write_record() {
+    tmp=$(mktemp "$1.XXXXXX")
+    printf '%s\n' "$2" > "$tmp"
+    sync
+    mv -f "$tmp" "$1"
+    sync
+}
+
+set_state() { write_record "$stage/state" "$1"; }
+
 check_tools() {
-    for cmd in uci ubus jsonfilter ip iw wg fw4 dnsmasq base64 dd readlink cmp nohup timeout; do need "$cmd"; done
+    for cmd in uci ubus jsonfilter ip iw wg fw4 nft dnsmasq base64 dd readlink cmp flock sha256sum mktemp timeout; do need "$cmd"; done
     [ -x /etc/init.d/network ] || die 'OpenWrt netifd is required'
     [ -x /etc/init.d/firewall ] || die 'OpenWrt firewall4 is required'
     [ -f /etc/openwrt_release ] || die 'Run this script on OpenWrt'
@@ -73,10 +94,11 @@ prepare() {
     done
     mkdir -p "$STAGES"
     stage="$STAGES/$(date +%Y%m%d-%H%M%S)-$$"
-    mkdir -p "$stage/config" "$stage/backup" "$stage/delta" "$stage/private"
+    mkdir "$stage"
+    mkdir "$stage/config" "$stage/backup" "$stage/delta" "$stage/private"
     CONFIG="$stage/config"; DELTA="$stage/delta"
     for name in $CONFIGS; do
-        cp "/etc/config/$name" "$stage/backup/$name"
+        cp -p "/etc/config/$name" "$stage/backup/$name"
         cp "/etc/config/$name" "$CONFIG/$name"
     done
     cp "$0" "$stage/lab-router.sh"
@@ -301,107 +323,220 @@ config rule
     option target 'ACCEPT'
 EOF
     done
+    # Count otherwise silent cross-zone policy drops, as in the virtual lab.
+    for role in office iot wan vpn; do
+        cat >> "$CONFIG/firewall" <<EOF
+
+config rule 'warehouse_${role}_forward_deny'
+    option name 'Warehouse-$role-forward-deny'
+    option src '$role'
+    option dest '*'
+    option proto 'all'
+    option target 'DROP'
+EOF
+    done
     for name in $CONFIGS; do u commit "$name"; done
     printf '%s\n' "radio=$radio" "service_device=$lan_device" "wan_device=$wan_device" > "$stage/summary.txt"
-    touch "$stage/.prepared"
+    manifest > "$stage/files.sha256"
+    set_state prepared
     printf 'Prepared %s\n' "$stage"
     printf 'Inspect staged files and private/ locally. Apply with: sh %s apply %s\n' "$0" "$stage"
     printf 'Service PC must be statically 192.168.30.10/24, gateway 192.168.30.1.\n'
 }
 
-apply() {
-    check_stage "$1"
-    need fw4
-    [ ! -d "$ACTIVE" ] || die 'Another lab apply is awaiting confirmation or rollback'
-    for name in $CONFIGS; do
-        cmp -s "/etc/config/$name" "$stage/backup/$name" || die "Live $name changed since prepare; create a fresh stage"
-    done
-    [ -z "${SSH_CONNECTION:-}" ] && die 'Apply from wired SSH on the existing service bridge'
+uptime_seconds() { read -r up rest < /proc/uptime; printf '%s\n' "${up%%.*}"; }
+within_window() {
+    [ "$(cat "$stage/boot")" = "$(cat /proc/sys/kernel/random/boot_id)" ] &&
+        [ "$(uptime_seconds)" -lt "$(cat "$stage/deadline")" ]
+}
+
+guard_running() {
+    [ -x /etc/rc.d/S18warehouse-netops-guard ] &&
+        [ "$(readlink -f /etc/rc.d/S18warehouse-netops-guard)" = /etc/init.d/warehouse-netops-guard ] &&
+        [ "$(ubus -t 5 call service list '{"name":"warehouse-netops-guard"}' |
+            jsonfilter -e '@["warehouse-netops-guard"].instances.watchdog.running')" = true ]
+}
+
+wired_session() {
+    [ -n "${SSH_CONNECTION:-}" ] || die 'Use a wired SSH session'
     client_ip=${SSH_CONNECTION%% *}
     lan_device=$(uci -q get network.lan.device)
     route=$(ip -4 route get "$client_ip")
-    case " $route " in *" dev $lan_device "*) ;; *) die 'SSH must arrive through the existing LAN bridge' ;; esac
-    case " $route " in *' via '*) die 'Use a directly attached wired management host' ;; esac
-    mkdir "$ACTIVE"
-    printf '%s\n' "$stage" > "$ACTIVE/stage"
-    # nohup survives the SSH disconnect caused by changing the service address.
-    nohup sh "$stage/lab-router.sh" timeout "$stage" > "$stage/rollback.log" 2>&1 < /dev/null &
-    printf '%s\n' "$!" > "$ACTIVE/watchdog.pid"
-    nohup sh "$stage/lab-router.sh" activate "$stage" > "$stage/apply.log" 2>&1 < /dev/null &
-    printf 'Application started. Reconnect from wired 192.168.30.10 to 192.168.30.1 and run confirm within 180 seconds.\n'
-    printf 'Application log: %s/apply.log\n' "$stage"
+    case " $route " in *" dev $lan_device "*) ;; *) die 'SSH must arrive through the LAN bridge' ;; esac
+    case " $route " in *' via '*) die 'Use a directly attached management host' ;; esac
+}
+
+# The marker and each disposition are durable before changing the next file.
+arm() {
+    [ ! -e "$ACTIVE" ] && [ ! -e /etc/warehouse-firewall-trial/pending ] &&
+        mkdir "$LEGACY" 2>/dev/null || die 'Another change requires recovery or confirmation'
+    # Older apply programs only recognize this directory as a lock.
+    printf '%s\n' "$stage" > "$LEGACY/v2"
+    mkdir -p "$JOURNAL"
+    # Until the second record commits, prepared/confirmed is still safe to retry.
+    write_record "$ACTIVE" "$stage"
+    set_state "$1"
+}
+
+finish() {
+    set_state "$1"
+    if [ -f "$LEGACY/v2" ] && [ "$(cat "$LEGACY/v2")" = "$stage" ]; then
+        rm -f "$LEGACY/v2"
+        rmdir "$LEGACY"
+    fi
+    rm -f "$ACTIVE"
+    sync
+}
+
+matches_record() {
+    [ -f "$2" ] && [ ! -L "$2" ] || return 1
+    hash=$(sha256sum "$2") || return 1
+    grep -qxF "${hash%% *}  $1" "$stage/files.sha256"
+}
+
+check_files() {
+    if [ "$2" != boot ]; then
+        changes=$(uci changes) && [ -z "$changes" ] || return 1
+    fi
+    for name in $CONFIGS; do
+        live=/etc/config/$name
+        [ -f "$live" ] && [ ! -L "$live" ] || return 1
+        matches_record "backup/$name" "$stage/backup/$name" || return 1
+        case "$1" in
+            # Do not depend on candidate files still existing during recovery.
+            either) cmp -s "$live" "$stage/backup/$name" || matches_record "config/$name" "$live" || return 1 ;;
+            restored) cmp -s "$live" "$stage/backup/$name" || return 1 ;;
+            backup|config) matches_record "config/$name" "$stage/config/$name" &&
+                           cmp -s "$live" "$stage/$1/$name" || return 1 ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
+install_files() {
+    for name in $CONFIGS; do
+        temp=$(mktemp "/etc/config/.$name.warehouse.XXXXXX") || return 1
+        if ! { cp -p "$stage/$1/$name" "$temp" && cmp -s "$stage/$1/$name" "$temp" &&
+               sync && mv -f "$temp" "/etc/config/$name"; }; then
+            rm -f "$temp"
+            return 1
+        fi
+    done
+    sync
+}
+
+reload_services() {
+    failed=0
+    timeout 25 /etc/init.d/network reload || failed=1
+    timeout 25 /etc/init.d/dnsmasq restart || failed=1
+    if [ -x /etc/init.d/odhcpd ]; then timeout 25 /etc/init.d/odhcpd restart || failed=1; fi
+    # fw4 restart would delete the live table before installing its replacement.
+    timeout 25 /etc/init.d/firewall reload || failed=1
+    [ "$failed" = 0 ]
+}
+
+restore() {
+    set_state restoring
+    if check_files either "$1" && install_files backup &&
+        { [ "$1" = boot ] || reload_services; } && check_files restored "$1"; then
+        finish restored
+        printf 'Original files restored from %s/backup\n' "$stage"
+    else
+        set_state recovery_failed
+        die "Recovery blocked or incomplete. Keep $stage and inspect from the console."
+    fi
+}
+
+apply() {
+    check_stage "$1"
+    [ "$state" = prepared ] || die 'This stage has already been used; prepare a new stage'
+    cmp -s "$stage/lab-router.sh" /root/lab-router.sh && cmp -s "$0" /root/lab-router.sh &&
+        guard_running || die 'Install and enable the matching recovery guard before applying'
+    wired_session
+    check_files backup runtime || die 'Live or staged files changed; prepare a new stage'
+    cat /proc/sys/kernel/random/boot_id > "$stage/boot"
+    echo "$(( $(uptime_seconds) + 180 ))" > "$stage/deadline"
+    arm armed
+    printf 'Queued. Reconnect from wired 192.168.30.10 to 192.168.30.1 and confirm within 180 seconds.\n'
+    printf 'Check %s/state and apply.log before confirming.\n' "$stage"
 }
 
 activate() {
-    check_stage "$1"
-    [ -f "$ACTIVE/stage" ] && [ "$(cat "$ACTIVE/stage")" = "$stage" ] || die 'No matching apply transaction'
-    # The worker survives SSH loss. Any command failure restores the saved configuration.
-    trap 'result=$?; if [ "$result" -ne 0 ]; then sh "$stage/lab-router.sh" rollback "$stage"; fi' 0
-    for name in $CONFIGS; do cp "$stage/config/$name" "/etc/config/$name"; done
-    # Syntax validation before any interface/firewall reload.
-    if ! timeout 15 fw4 check > "$stage/firewall-check.log" 2>&1; then
-        die 'firewall4 validation failed; restoring original configuration'
-    fi
-    timeout 25 /etc/init.d/network reload
-    timeout 25 /etc/init.d/dnsmasq restart
-    if [ -x /etc/init.d/odhcpd ]; then timeout 25 /etc/init.d/odhcpd restart; fi
-    timeout 25 /etc/init.d/firewall restart
-    touch "$stage/.activated"
+    guard_running && check_files backup runtime && install_files config &&
+        timeout 15 fw4 check && reload_services && check_files config runtime
+}
+
+# Only the supervised worker activates. A killed worker in "applying" must
+# restore on its next invocation, never continue from partially written files.
+reconcile() {
+    [ -f "$ACTIVE" ] || return 0
+    check_stage "$(cat "$ACTIVE")"
+    case "$state" in
+        prepared|confirmed|restored) finish "$state"; return ;;
+        recovery_failed) [ "$1" = boot ] || return 0 ;;
+        armed)
+            if [ "$1" = runtime ] && within_window; then
+                set_state applying
+                if activate >"$stage/apply.log" 2>&1 && within_window; then
+                    set_state pending
+                    return
+                fi
+            fi ;;
+        pending) if [ "$1" = runtime ] && within_window; then return; fi ;;
+        applying|restoring) ;;
+        *) die 'Unknown pending transaction; inspect locally' ;;
+    esac
+    restore "$1"
+}
+
+live_grant() {
+    # A matching comment alone is insufficient. Verify the destination,
+    # TCP port and target, followed by this zone's explicit final drop.
+    chain=$(timeout 5 nft -n list chain inet fw4 "forward_$1") || return 1
+    actual=$(printf '%s\n' "$chain" | awk -v zone="$1" '
+        { sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "")
+          gsub(/counter packets [0-9]+ bytes [0-9]+/, "counter") }
+        $0 == "chain forward_" zone " {" { body=1; next }
+        body && $0 == "}" { body=0; next }
+        body { sub(/ comment ".*"$/, ""); print }
+        END { exit body }') || return 1
+    [ "$actual" = "ip daddr 192.168.30.10 tcp dport $2 counter jump accept_to_service
+counter drop
+jump drop_to_$1" ]
 }
 
 confirm() {
-    [ -f "$ACTIVE/stage" ] || die 'No active change to confirm'
-    case "${SSH_CONNECTION:-}" in '192.168.30.'*) ;; *) die 'Confirm from a wired service-network SSH client' ;; esac
-    client_ip=${SSH_CONNECTION%% *}
-    route=$(ip -4 route get "$client_ip")
-    lan_device=$(uci -q get network.lan.device)
-    case " $route " in *" dev $lan_device "*) ;; *) die 'Confirm must arrive through the service bridge' ;; esac
-    case " $route " in *' via '*) die 'Use a directly attached service host' ;; esac
-    stage=$(cat "$ACTIVE/stage")
-    [ -f "$stage/.activated" ] || die 'Application still running or failed; inspect apply.log'
-    mkdir "$ACTIVE/decision" 2>/dev/null || die 'Timeout rollback has already begun'
-    touch "$stage/.confirmed"
-    rm -f "$ACTIVE/stage" "$ACTIVE/watchdog.pid"
-    rmdir "$ACTIVE/decision" "$ACTIVE"
+    [ -f "$ACTIVE" ] || die 'No active change to confirm'
+    check_stage "$(cat "$ACTIVE")"
+    [ "$state" = pending ] || die 'Application is not ready for confirmation'
+    wired_session
+    case "$client_ip" in 192.168.30.*) ;; *) die 'Confirm from the wired service network' ;; esac
+    guard_running && check_files config runtime && timeout 15 fw4 check &&
+        ip -4 addr show dev "$lan_device" | grep -qF 'inet 192.168.30.1/24 ' &&
+        live_grant office 8080 && live_grant iot 1883 ||
+        die 'Live configuration or recovery guard could not be verified'
+    within_window || { restore runtime; die 'Confirmation window closed'; }
+    finish confirmed
     printf 'Confirmed. Saved original configuration at %s/backup\n' "$stage"
 }
 
 rollback() {
     check_stage "$1"
-    failed=0
-    for name in $CONFIGS; do cp "$stage/backup/$name" "/etc/config/$name" || failed=1; done
-    # Attempt every service even if one fails, and leave the transaction for recovery on error.
-    timeout 25 /etc/init.d/network reload || failed=1
-    timeout 25 /etc/init.d/dnsmasq restart || failed=1
-    if [ -x /etc/init.d/odhcpd ]; then timeout 25 /etc/init.d/odhcpd restart || failed=1; fi
-    timeout 25 /etc/init.d/firewall restart || failed=1
-    if [ "$failed" != 0 ]; then
-        touch "$stage/.rollback-failed"
-        die "Recovery attempted but a service failed; inspect $stage and recover over wired LAN/failsafe"
+    if [ -f "$ACTIVE" ]; then
+        [ "$(cat "$ACTIVE")" = "$stage" ] || die 'A different transaction is pending'
+    else
+        [ "$state" = confirmed ] || die 'No applied configuration to restore'
+        check_files config runtime || die 'Live configuration changed; reconcile from the console'
+        arm restoring
     fi
-    if [ -f "$ACTIVE/stage" ] && [ "$(cat "$ACTIVE/stage")" = "$stage" ]; then
-        rm -f "$ACTIVE/stage" "$ACTIVE/watchdog.pid"
-        rmdir "$ACTIVE/decision" 2>/dev/null || :
-        rmdir "$ACTIVE" 2>/dev/null || :
-    fi
-    touch "$stage/.rolled-back"
-    printf 'Original configuration restored from %s/backup\n' "$stage"
-}
-
-timeout_guard() {
-    check_stage "$1"
-    sleep 180
-    if [ -f "$stage/.confirmed" ] || [ -f "$stage/.rolled-back" ]; then
-        if [ -f "$ACTIVE/stage" ] && [ "$(cat "$ACTIVE/stage")" = "$stage" ]; then
-            rm -f "$ACTIVE/stage" "$ACTIVE/watchdog.pid"
-            rmdir "$ACTIVE" 2>/dev/null || :
-        fi
-    elif [ -f "$ACTIVE/stage" ] && [ "$(cat "$ACTIVE/stage")" = "$stage" ] && mkdir "$ACTIVE/decision" 2>/dev/null; then
-        sh "$stage/lab-router.sh" rollback "$stage"
-    fi
+    restore runtime
 }
 
 status() {
+    if [ -f "$ACTIVE" ]; then
+        check_stage "$(cat "$ACTIVE")"
+        printf 'Unfinished transaction: %s (%s)\n' "$stage" "$state"
+    fi
     printf '\nInterface summary\n'
     for interface in lan office iot wan wg_admin; do
         ubus call "network.interface.$interface" status 2>/dev/null | jsonfilter -e '@.interface' -e '@.up' -e '@.ipv4_address[*].address' || :
@@ -415,14 +550,26 @@ status() {
 }
 
 case "${1:-}" in
+    watch)
+        while :; do
+            if [ -f "$ACTIVE" ]; then sh "$0" reconcile || :; fi
+            sleep 2
+        done ;;
+    apply|confirm|rollback|boot-recover|reconcile)
+        # The virtual trial refuses this journal while active. Share its lock
+        # so admission decisions cannot race on a mixed test installation.
+        exec 9>/var/lock/warehouse-firewall-trial.lock
+        flock -x 9 ;;
+esac
+case "${1:-}" in
     prepare)
         shift
         case "$#" in 0) prepare ;; 2) [ "$1" = --radio ] || die 'Expected --radio radioN'; prepare "$2" ;; *) die 'Usage: prepare [--radio radioN]' ;; esac ;;
     apply) [ "$#" = 2 ] || die 'Usage: apply STAGE_DIRECTORY'; apply "$2" ;;
-    activate) [ "$#" = 2 ] || die 'Internal usage: activate STAGE_DIRECTORY'; activate "$2" ;;
+    boot-recover) reconcile boot ;;
+    reconcile) reconcile runtime ;;
     confirm) confirm ;;
     rollback) [ "$#" = 2 ] || die 'Usage: rollback STAGE_DIRECTORY'; rollback "$2" ;;
-    timeout) [ "$#" = 2 ] || die 'Usage: timeout STAGE_DIRECTORY'; timeout_guard "$2" ;;
     status) status ;;
     *) printf 'Usage: sh lab-router.sh prepare [--radio radioN] | apply STAGE_DIR | confirm | rollback STAGE_DIR | status\n'; exit 2 ;;
 esac

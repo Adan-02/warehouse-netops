@@ -19,7 +19,7 @@ from unittest import mock
 from ops.common import atomic_json, component, iso_time, private_config, validate_snapshot
 from ops.receiver import receive
 from ops.observer import parse_router, site_once, cloud_once, ssh_arguments
-from ops.webhook import DeliveryStore, destination, notification, send
+from ops.webhook import DeliveryStore, EventCursorMismatch, destination, notification, send
 
 PEER='AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE='
 NOW=1000
@@ -120,6 +120,62 @@ class OutboxTests(unittest.TestCase):
         value=self.page(1,2);value['changes'][1]['change_id']=1
         with self.assertRaises(ValueError):self.store.accept_changes(value,self.config)
         self.assertEqual(self.store.cursor,0);self.assertEqual(self.store.summary()['deliveries'],{})
+
+    def test_rewind_stays_blocked_across_restart_without_losing_a_pending_delivery(self):
+        self.store.initialize(149, self.config)
+        self.store.accept_changes(self.page(150), self.config)
+        with self.assertRaisesRegex(EventCursorMismatch, 'cursor_rewound'):
+            self.store.accept_changes(self.page(latest=1), self.config)
+        with self.assertRaisesRegex(EventCursorMismatch, 'cursor_rewound'):
+            self.store.accept_changes(self.page(latest=1), {'enabled':False})
+        self.store.close()
+        self.store=DeliveryStore(self.path, clock=lambda:self.now)
+        with self.assertRaisesRegex(EventCursorMismatch, 'cursor_rewound'):
+            self.store.accept_changes(self.page(151), self.config)
+        self.assertEqual(self.store.cursor, 150)
+        self.assertEqual(self.store.summary()['deliveries'], {'pending':1})
+        self.store.initialize(151, self.config)
+        self.assertEqual(self.store.accept_changes(self.page(152), self.config), 1)
+        self.assertIsNone(self.store.summary()['event_sync_block'])
+        self.assertEqual(self.store.summary()['deliveries'], {'pending':2})
+
+    def test_identity_change_or_missing_page_does_not_skip_or_enqueue_events(self):
+        source = 'a'*32
+        for page, reason in (
+                (dict(self.page(2), stream_id='b'*32), 'stream_changed'),
+                (self.page(2), 'stream_changed'),
+                (dict(self.page(2), stream_id=source, after_anchor='e'*64), 'cursor_reused'),
+                (dict(self.page(2,4), stream_id=source), 'changes_missing'),
+                (dict(self.page(latest=3), stream_id=source), 'changes_missing')):
+            with self.subTest(reason=reason):
+                self.store.initialize(1, self.config, stream_id=source, anchor='f'*64)
+                page = dict(dict(after_anchor=None, next_anchor=None, latest_anchor=None), **page)
+                with self.assertRaisesRegex(EventCursorMismatch, reason):
+                    self.store.accept_changes(page, self.config)
+                self.assertEqual(self.store.cursor,1)
+                self.assertEqual(self.store.summary()['deliveries'],{})
+
+    def test_paginated_upgrade_retains_a_cursor_anchor_and_tolerates_expired_anchors(self):
+        source = 'a'*32
+        self.store.initialize(0, self.config)
+        def accept(page, after, next_anchor, latest):
+            return self.store.accept_changes(dict(page, stream_id=source, after_anchor=after,
+                                                   next_anchor=next_anchor, latest_anchor=latest), self.config)
+        self.assertEqual(accept(self.page(1,latest=2), None, '1'*64, '2'*64), 1)
+        self.assertEqual(accept(self.page(2), '1'*64, '2'*64, '2'*64), 1)
+        self.assertEqual(accept(self.page(), None, None, None), 0)
+        self.assertEqual(self.store.cursor,2)
+        with self.assertRaisesRegex(EventCursorMismatch, 'cursor_reused'):
+            accept(self.page(), '3'*64, '3'*64, '3'*64)
+
+    def test_first_empty_page_after_upgrade_identifies_the_old_cursor(self):
+        self.store.initialize(1, self.config)
+        def empty(char):
+            return dict(self.page(), stream_id='a'*32, after_anchor=char*64, next_anchor=char*64,
+                        latest_anchor=char*64)
+        self.assertEqual(self.store.accept_changes(empty('1'),self.config),0)
+        with self.assertRaisesRegex(EventCursorMismatch, 'cursor_reused'):
+            self.store.accept_changes(empty('2'),self.config)
 
     def test_disabled_notifications_do_not_enqueue(self):
         self.store.accept_changes(self.page(1,2),{'enabled':False})
@@ -225,19 +281,66 @@ class WebhookTests(unittest.TestCase):
         self.assertNotIn('sensitive-url',json.dumps(result))
 
 
-def router_transcript():
-    parts=['WH_OBSERVER_1','WAN',json.dumps({'up':True}),'ROUTES','default via 192.168.200.1 dev eth0','10.89.0.1 dev wg_warehouse proto static scope link','HANDSHAKES',PEER+'\t990']
+def router_transcript(wan=None, nft_sections=None):
+    if wan is None: wan={'up':True,'l3_device':'eth0'}
+    parts=['WH_OBSERVER_1','WAN',json.dumps(wan),'ROUTES','default via 192.168.200.1 dev eth0','10.89.0.1 dev wg_warehouse proto static scope link','HANDSHAKES',PEER+'\t990']
     for role in ('OFFICE','IOT','WAN'):
-        parts += ['COUNTERS_'+role,json.dumps({'nftables':[{'rule':{'chain':'forward_'+role.lower(),'comment':'Warehouse-forward-deny','expr':[{'counter':{'packets':4}}]}}]})]
+        rule = {'chain':'forward_'+role.lower(), 'comment':'Warehouse-forward-deny', 'expr':[{'counter':{'packets':4}}]}
+        parts += ['COUNTERS_'+role, (nft_sections or {}).get(role, json.dumps({'nftables':[{'rule':rule}]}))]
     return '\n'.join(parts+['END'])+'\n'
 
 
 class ObserverTests(unittest.TestCase):
+    def test_wan_matches_the_reported_l3_device_exactly(self):
+        for interface in ('pppoe-wan', 'ens9', 'eth0.2'):
+            transcript = router_transcript({'up': True, 'l3_device': interface, 'device': 'eth0'})
+            for dev, expected in ((interface, 'healthy'), (interface+'0', 'unhealthy'), ('eth0', 'unhealthy')):
+                with self.subTest(interface=interface, dev=dev):
+                    routes = transcript.replace('default via 192.168.200.1 dev eth0', 'default dev '+dev)
+                    self.assertEqual(parse_router(routes, PEER, NOW)['components']['wan']['state'], expected)
+
+    def test_missing_interface_is_unknown_unless_explicitly_down(self):
+        for wan, expected in (({'up': True}, 'unknown'), ({'up': False}, 'unhealthy'),
+                              ({'up': True, 'l3_device':'eth0 extra'}, 'unknown'), ({}, 'unknown')):
+            rows = parse_router(router_transcript(wan), PEER, NOW)['components']
+            self.assertEqual(rows['wan']['state'], expected)
+            self.assertEqual(rows['wireguard']['state'], 'healthy')
+
     def test_site_parses_real_sections_without_private_material(self):
         result=parse_router(router_transcript(),PEER,NOW)
         self.assertEqual(result['components']['wan']['state'],'healthy')
         self.assertEqual(result['components']['wireguard']['state'],'healthy')
         self.assertEqual(result['components']['wan']['evidence']['counters']['iot_denied_packets'],4)
+
+    def test_fw4_denies_require_the_correct_chain_and_comment_and_preserve_zero(self):
+        sections = {}
+        for role, count in (('office', 0), ('iot', 5), ('wan', 8)):
+            rule = {'family':'inet', 'table':'fw4', 'chain':'forward_'+role,
+                    'comment':f'!fw4: Warehouse-{role}-forward-deny',
+                    'expr':[{'counter':{'packets':count,'bytes':64*count}}, {'drop':None}]}
+            unrelated = [dict(rule, chain='forward_other'), dict(rule, table='other'),
+                         dict(rule, comment='!fw4: Warehouse-vpn-forward-deny'),
+                         dict(rule, comment=rule['comment']+'-backup')]
+            items = [{'metainfo':{}}] + [{'rule':item} for item in [rule, *unrelated]]
+            sections[role.upper()] = json.dumps({'nftables':items})
+        rows = parse_router(router_transcript(nft_sections=sections), PEER, NOW)['components']
+        self.assertEqual(rows['wan']['evidence']['counters'],
+                         {'office_denied_packets':0, 'iot_denied_packets':5, 'wan_denied_packets':8})
+
+    def test_missing_or_invalid_nft_counter_is_unknown_only_for_its_zone(self):
+        rule = {'chain':'forward_iot', 'comment':'Warehouse-iot-forward-deny'}
+        bad = ['', '{', 'null', '{"nftables":null}', '{"nftables":[]}', '['*2000+']'*2000]
+        expressions = [None, [], [{'drop':None}], [{'counter':{}}], [{'counter':None}]]
+        expressions.extend([{'counter':{'packets':n}}] for n in (None, False, -1, 1.5, '9', 2**64))
+        for expr in expressions:
+            bad.append(json.dumps({'nftables':[{'rule':dict(rule, expr=expr)}]}))
+        for section in bad:
+            with self.subTest(section=section[:120]):
+                rows = parse_router(router_transcript(nft_sections={'IOT':section}), PEER, NOW)['components']
+                self.assertEqual(rows['wan']['state'], 'healthy')
+                self.assertEqual(rows['wireguard']['state'], 'healthy')
+                self.assertEqual(rows['wan']['evidence']['counters'],
+                                 {'office_denied_packets':4, 'iot_denied_packets':None, 'wan_denied_packets':4})
 
     def test_site_error_replaces_green_with_unknown(self):
         with tempfile.TemporaryDirectory() as directory:

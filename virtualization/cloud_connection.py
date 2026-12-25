@@ -1,4 +1,4 @@
-"""Guangzhou management connection only. No US endpoint or credentials here."""
+"""Manage the Guangzhou SSH connection."""
 import json
 from pathlib import Path
 import paramiko

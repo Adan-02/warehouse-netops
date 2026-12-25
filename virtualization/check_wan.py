@@ -1,8 +1,4 @@
-"""Verify three exact host-to-service TCP denials through the OpenWrt WAN.
-
-Only a temporary Windows ActiveStore /32 is added. No default route, cloud,
-WireGuard configuration, existing route or firewall rule is modified.
-"""
+"""Test VMnet8 to OpenWrt WAN access through a temporary ActiveStore /32 route."""
 from __future__ import annotations
 
 import argparse
@@ -192,9 +188,9 @@ class WanVerifier:
     def run(self):
         report = {'observed_at': datetime.now(timezone.utc).isoformat(), 'phase': 'wan-policy',
             'source': SOURCE, 'gateway': GATEWAY, 'destination': DESTINATION, 'ports': list(PORTS),
-            'scope': 'Windows VMnet8 host through OpenWrt WAN to the single-NIC service VM',
+            'scope': 'VMnet8 to OpenWrt WAN',
             'checks': [], 'cloud_or_us_accessed': False, 'router_rules_mutated': False,
-            'not_verified': ['physical WAN', 'Internet-origin traffic', 'WireGuard remote policy']}
+        }
         def add(name, status, evidence):
             report['checks'].append({'name': name, 'status': status, 'evidence': evidence})
         try:
@@ -202,18 +198,17 @@ class WanVerifier:
         except RouteError as error:
             add('windows_route_operation', 'needs_admin' if error.needs_admin else 'inconclusive', {'detail': str(error)})
         except Exception as error:
-            add('evidence_collection', 'inconclusive', {'error_type': type(error).__name__, 'detail': 'No refusal conclusion is drawn from missing transport evidence.'})
+            add('evidence_collection', 'inconclusive', {'error_type': type(error).__name__, 'detail': 'Check the VMnet8 connection and VM consoles.'})
         finally:
             if self.owned is not None:
                 try:
                     cleanup = self.routes.remove_owned(self.owned)
                     add('temporary_route_removed', 'pass' if cleanup.get('owned_exact_route_absent') is True else 'failed', cleanup)
                 except Exception as error:
-                    add('temporary_route_removed', 'failed', {'error_type': type(error).__name__, 'owned_route': route_identity(self.owned), 'action': 'Inspect this exact temporary route; no broad removal was attempted.'})
+                    add('temporary_route_removed', 'failed', {'error_type': type(error).__name__, 'owned_route': route_identity(self.owned), 'action': 'Inspect this exact temporary route.'})
         statuses = [item['status'] for item in report['checks']]
         report['passed'] = bool(statuses) and all(item == 'pass' for item in statuses)
         report['status'] = 'passed' if report['passed'] else 'failed' if 'failed' in statuses else 'needs_admin' if 'needs_admin' in statuses else 'inconclusive'
-        report['interpretation'] = 'A TCP denial requires the correct bound source, verified service listeners, a verified temporary route, unchanged fw4 rules and an increased deny counter directly in forward_wan for that port. A timeout alone proves nothing.'
         return report
 
     def _checks(self, report, add):

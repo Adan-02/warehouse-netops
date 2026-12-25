@@ -5,7 +5,7 @@ umask 077
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 die() { printf '%s\n' "$1" >&2; exit 1; }
-for program in flock fw4 uci ubus jsonfilter sha256sum timeout; do
+for program in flock fw4 uci ubus jsonfilter sha256sum timeout nft awk cmp mktemp; do
     command -v "$program" >/dev/null || die "Missing required command: $program"
 done
 [ "$(id -u)" = 0 ] || die 'Root required'

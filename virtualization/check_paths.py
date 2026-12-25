@@ -1,9 +1,4 @@
-"""Identity-path and Office/IoT isolation checks on the real wired VM lab.
-
-Identity collection is read-only. Isolation creates only two private, uniquely
-named, short-lived TCP-9000 listeners and always stops them in finally. Nothing
-changes firewall policy, long-running services, cloud servers, or credentials.
-"""
+"""Check MQTT identity and Office/IoT isolation with temporary TCP 9000 listeners."""
 from __future__ import annotations
 
 import argparse
@@ -172,8 +167,8 @@ class PathsRunner:
     @staticmethod
     def report(phase):
         return {"observed_at": datetime.now(timezone.utc).isoformat(), "phase": phase,
-                "scope": "VMware wired lab; COM1; fixed endpoints only", "checks": [],
-                "cloud_or_us_accessed": False, "not_verified": ["physical Wi-Fi and ESP32"],
+                "scope": "VMware COM1", "checks": [],
+                "cloud_or_us_accessed": False,
                 "temporary_units": [], "cleanup": []}
 
     def add(self, report, name, status, evidence):
@@ -207,14 +202,14 @@ class PathsRunner:
             ports = {row.get('source_port') for row in last.get('mqtt_sockets', []) if row.get('source_ip') == ADDRESSES['iot'] and row.get('peer_ip') == ADDRESSES['service'] and row.get('peer_port') == 1883 and row.get('main_pid_matches') is True}
             matching = [row for row in broker.get('connections', []) if row.get('source_ip') == ADDRESSES['iot'] and row.get('source_port') in ports and row.get('username') == 'cabinet-01']
             auth = bool(matching) and broker.get('command_exit') == 0 and running
-            self.add(report, 'broker_authentication_matches_live_iot_source', 'pass' if auth else 'inconclusive', {**broker, 'matching_connections': matching, 'interpretation': 'Missing/unknown/expired connection notices cannot prove the authenticated source; no credentials were read.'})
+            self.add(report, 'broker_authentication_matches_live_iot_source', 'pass' if auth else 'inconclusive', {**broker, 'matching_connections': matching})
             value = api.get('data', {})
             fresh = api.get('source_ip') == ADDRESSES['office'] and api.get('connected') is True and api.get('status') == 200 and value.get('broker_connected') is True and value.get('data_status') == 'online' and value.get('demo_mode') is True
             payload = public_payload(value)
             matched = payload is not None and any(all(sample.get(key) == item for key, item in payload.items()) for sample in samples)
             self.add(report, 'office_fresh_api_matches_iot_puback_payload', 'pass' if fresh and matched else 'inconclusive', {'api': api, 'exact_seq_temperature_humidity_match': matched})
         except (Exception, KeyboardInterrupt) as error:
-            self.add(report, 'identity_collection', 'inconclusive', {'error_type': type(error).__name__, 'detail': str(error) if isinstance(error, ProtocolError) else 'Inspect the indicated local VM; arbitrary error text is not exported.'})
+            self.add(report, 'identity_collection', 'inconclusive', {'error_type': type(error).__name__, 'detail': str(error) if isinstance(error, ProtocolError) else 'Inspect the indicated local VM.'})
         return self.finish(report)
 
     def isolation(self):
@@ -276,7 +271,7 @@ class PathsRunner:
         except StopCollection:
             pass
         except (Exception, KeyboardInterrupt) as error:
-            self.add(report, 'isolation_execution', 'inconclusive', {'error_type': type(error).__name__, 'detail': str(error) if isinstance(error, ProtocolError) else 'Inspect the indicated local VM; arbitrary error text is not exported.'})
+            self.add(report, 'isolation_execution', 'inconclusive', {'error_type': type(error).__name__, 'detail': str(error) if isinstance(error, ProtocolError) else 'Inspect the indicated local VM.'})
         finally:
             for role, unit, address in reversed(attempted):
                 try:

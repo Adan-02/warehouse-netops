@@ -1,6 +1,8 @@
 # OpenWrt 实验路由器
 
-本目录给独立的课堂实验路由器生成配置。`prepare` 从设备当前的 UCI 配置读取真实 LAN bridge、WAN 端口和 2.4 GHz 无线电，保留物理端口、交换芯片和无线驱动参数。`apply` 会替换网络地址、无线 SSID、DHCP 和防火墙策略，并保存原始配置。
+按下表连接服务电脑、总部测试机和无线终端。分区与恢复测试见[离线 OpenWrt 回归](tests/openwrt/README.md)。
+
+本目录给独立的课堂实验路由器生成配置。`prepare` 从设备当前的 UCI 配置读取 LAN bridge、WAN 端口和 2.4 GHz 无线电，保留物理端口、交换芯片和无线驱动参数。`apply` 会替换网络地址、无线 SSID、DHCP 和防火墙策略，并保存原始配置。
 
 ## 接线和地址
 
@@ -14,7 +16,7 @@
 | 总部测试机的有线网卡 | 静态 `172.31.250.2/24`，课堂隔离链路，无需设置默认网关 |
 | WireGuard | 路由器 `10.66.66.1/24`，总部测试机 `10.66.66.2/32` |
 
-Docker 电脑插 LAN 口，总部测试机插 WAN 口。WAN 的网线承载课堂模拟广域网。第一版不依赖真实互联网、公网 IP 或云服务器。地址若与电脑其他网络重叠，应先为独立实验调整地址方案，并同步修改服务端、固件、路由脚本和测试目标。
+Docker 电脑插 LAN 口，总部测试机插 WAN 口。WAN 的网线承载课堂模拟广域网。地址若与电脑其他网络重叠，应先为独立实验调整地址方案，并同步修改服务端、固件、路由脚本和测试目标。
 
 ### 访问矩阵
 
@@ -26,7 +28,7 @@ Docker 电脑插 LAN 口，总部测试机插 WAN 口。WAN 的网线承载课�
 | WAN 测试机 | 路由器 `51820/UDP` | 丢弃 |
 | 有线服务区 | 路由器本机维护 | 跨区转发丢弃 |
 
-办公和 IoT 网络额外允许访问路由器本机的 DHCP、DNS。该脚本没有全区 forwarding，也没有用于绕过回程路由的 masquerade。服务电脑必须使用路由器作为实验网卡的回程网关，或显式设置到 `192.168.10.0/24`、`192.168.20.0/24`、`10.66.66.0/24` 经 `192.168.30.1` 的路由。同一有线服务区内的主机属于受信任管理域，其二层流量不经过路由器跨区防火墙。
+办公和 IoT 网络额外允许访问路由器本机的 DHCP、DNS。服务电脑必须使用路由器作为实验网卡的回程网关，或显式设置到 `192.168.10.0/24`、`192.168.20.0/24`、`10.66.66.0/24` 经 `192.168.30.1` 的路由。同一有线服务区内的主机属于受信任管理域，其二层流量不经过路由器跨区防火墙。
 
 ## 先核对硬件
 
@@ -48,9 +50,14 @@ fw4 check
 
 ## 准备与应用
 
-下面命令在路由器上的 SSH 终端执行。先将 `lab-router.sh` 复制至设备 `/root/lab-router.sh`。OpenWrt 的 Dropbear 默认可能不支持现代 scp 的 SFTP 模式，可用 `scp -O`，也可以通过串口或已有文件传输方式复制。
+核实板型、回程和有线救援路径。准备外部备份并核对本机没有未完成的旧变更。将同版 [lab-router.sh](lab-router.sh) 与 [warehouse-netops-guard](warehouse-netops-guard) 分别放在 `/root/lab-router.sh` 和 `/etc/init.d/warehouse-netops-guard`。遇到已有同名文件先核对归属与版本。保留旧备份，不再用旧脚本或旧阶段目录操作。
+
+在路由器本地启用恢复服务。它由 procd 监管，在 fw4 和网络服务之前检查上次未完成的变更。未启用或未运行时 `apply` 会拒绝写入。
 
 ```sh
+chmod 700 /root/lab-router.sh /etc/init.d/warehouse-netops-guard
+/etc/init.d/warehouse-netops-guard enable
+/etc/init.d/warehouse-netops-guard start
 sh /root/lab-router.sh prepare
 # 多个 2.4GHz radio 时，按实际名称显式选择
 # sh /root/lab-router.sh prepare --radio radio0
@@ -60,7 +67,8 @@ sh /root/lab-router.sh prepare
 
 - `config/` 存放待应用的四份 UCI 配置。
 - `backup/` 保存应用前四份原始配置。
-- `summary.txt` 记录使用的真实 bridge、WAN 设备和 radio。
+- `files.sha256` 和 `state` 记录两套配置的摘要和本次变更进度。
+- `summary.txt` 记录使用的bridge、WAN 设备和 radio。
 - `private/wifi-passwords.txt` 存放两套 Wi-Fi 密码。
 - `private/warehouse-admin.conf` 存放可导入 WireGuard 客户端的私密配置。
 
@@ -68,19 +76,19 @@ sh /root/lab-router.sh prepare
 
 从直接插在 LAN 口的电脑通过旧地址建立 SSH，检查待应用配置后执行。
 
-脚本检查 SSH 来源是否经 LAN bridge 直连。旧配置里的 Wi-Fi 可能也桥接在同一个 LAN，因此这项检查不能独立证明网线连接，应用前需实际确认使用有线网卡。
+脚本检查 SSH 来源是否经 LAN bridge 直连。应用前确认当前 SSH 会话使用有线网卡。
 
 ```sh
 sh /root/lab-router.sh apply STAGE_DIR
 ```
 
-此时旧 SSH 可能断开。把服务电脑有线网卡改为 `192.168.30.10/24`、网关 `192.168.30.1`，重新 SSH 到 `192.168.30.1`，在 **180 秒内**确认。
+排队成功后，守护进程才开始应用，旧 SSH 可能断开。把服务电脑有线网卡改为 `192.168.30.10/24`、网关 `192.168.30.1`，重新 SSH 到 `192.168.30.1`。确认 `STAGE_DIR/state` 为 `pending`、实际接线和访问符合预期后，从发起时起 **180 秒内**确认。有疑问就让它自动回退。
 
 ```sh
 sh /root/lab-router.sh confirm
 ```
 
-脚本会启动独立于 SSH 的回退计时器。未及时从直接相连的有线服务网段确认，会恢复备份配置。应用前若配置已被其他操作修改，脚本要求重新 `prepare`。若 firewall4 检查失败，会恢复原配置并把错误留在阶段目录。
+每个阶段只用一次。确认前检查启动号、单调时钟期限、配置摘要、LAN 地址和两条转发规则。服务重载使用 `firewall reload` 保留切换期间的防火墙表。应用失败、未按时确认或启动时仍未确认，守护进程会尝试恢复四份备份。应用日志见阶段目录下的 `apply.log`。
 
 需要恢复本阶段原始配置时执行。
 
@@ -88,14 +96,14 @@ sh /root/lab-router.sh confirm
 sh /root/lab-router.sh rollback STAGE_DIR
 ```
 
-网络重载会中断当前连接。备份保留用于后续人工恢复。若设备重启发生在计时器期间，内存中的计时器无法跨重启继续运行，应通过有线维护地址或 OpenWrt failsafe 恢复备份。首次应用安排在可物理接触、可恢复的实验设备上。
+网络重载会中断当前连接。仅在 `state` 为 `restored` 并核对原地址和服务后判定恢复。若状态为 `recovery_failed`，保留阶段目录和 `/etc/warehouse-netops-guard/active`，停止新的变更。用有线控制台核查外部编辑、原备份摘要、服务和存储状态。处理冲突后重试本次回滚，必要时通过 OpenWrt failsafe 使用外部备份。只要有未结变更就不要替换脚本或禁用守护服务。
 
 ## WireGuard 客户端
 
 1. 将 `private/warehouse-admin.conf` 导入总部测试机的 WireGuard 客户端。
 2. 先把该电脑有线网卡配置成 `172.31.250.2/24`，接至路由器 WAN 口。
 3. 先记录未连接 VPN 时访问 `http://192.168.30.10:8080` 的结果，再激活隧道。客户端 `AllowedIPs` 仅安装到服务电脑的 `/32` 路由，服务端防火墙再限制具体端口。
-4. `wg show wg_admin` 看到握手只是隧道证据，还需从客户端实际访问看板和实验主机 SSH。
+4. 用 `wg show wg_admin` 检查握手，从客户端访问看板并登录实验主机 SSH。
 
 服务电脑的 TCP 22 由主机 SSH 服务提供，Docker 看板项目不附带 SSH 守护进程。先在该电脑配置好本地实验账号和密钥，并用允许/禁止来源测试。Windows Docker Desktop 的虚拟网络与主机防火墙需另外验证，Linux 服务主机更接近最终展示拓扑。
 
@@ -125,6 +133,4 @@ logread -e netifd
 - [OpenWrt WireGuard](https://openwrt.org/docs/guide-user/services/vpn/wireguard/serverclient)
 - [WireGuard AllowedIPs](https://www.wireguard.com/#cryptokey-routing)
 
-本目录代码尚需在具体路由器型号上验证无线多 AP、fw4 实际规则与回退流程，不能用本地脚本语法检查代替硬件验收。
-
-`tests/test-rollback.sh` 是可选的隔离回归测试。只在一次性 Linux 容器里以 `WAREHOUSE_DISPOSABLE_CONTAINER=1` 运行，它会在容器自身的 `/etc/config`、`/etc/init.d` 和 `/root` 建立故障桩，检查回退失败的报告、后续服务继续恢复及 firewall4 检查失败时的自动恢复。它不会验证无线或真实转发路径。
+`tests/test-rollback.sh` 是可选的隔离回归测试。只在一次性 Linux 容器里以 `WAREHOUSE_DISPOSABLE_CONTAINER=1` 运行，它会在容器自身的 `/etc/config`、`/etc/init.d` 和 `/root` 建立故障桩，检查回退失败的报告、后续服务继续恢复及 firewall4 检查失败时的自动恢复。

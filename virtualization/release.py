@@ -1,8 +1,4 @@
-"""Build, publish and roll back immutable warehouse dashboard releases.
-
-Artifacts and backups stay local/private. Network operations use the existing
-Guangzhou tunnel only and never use the provisioning/staging network.
-"""
+"""Build dashboard releases locally and manage deployments via the Guangzhou tunnel."""
 from __future__ import annotations
 
 import argparse

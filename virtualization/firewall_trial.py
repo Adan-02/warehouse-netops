@@ -17,7 +17,7 @@ else:
 
 EVIDENCE = Path(__file__).resolve().parents[1] / 'evidence'
 CANDIDATES = ('sensor-only', 'demo-block')
-STATES = ('pending', 'confirmed', 'rolled_back', 'recovery_failed', 'unknown')
+STATES = ('unchanged', 'pending', 'confirmed', 'rolled_back', 'recovery_failed', 'unknown')
 ID = re.compile(r'[0-9a-f]{32}')
 FIELDS = ('device_id', 'demo_mode', 'broker_connected', 'data_status',
           'storage_state', 'boot_id', 'seq', 'last_seen_at')
@@ -114,6 +114,7 @@ class Guangzhou:
                 return None
             return {'id': identifier, 'state': row['state'],
                     'candidate': selected if selected in CANDIDATES else None,
+                    'verified_policy': selected if selected in CANDIDATES and row.get('verified_policy') == selected else None,
                     'applied_at': timestamp(row.get('applied_at')),
                     'restored_at': timestamp(row.get('restored_at'))}
         except Exception:
@@ -204,12 +205,19 @@ class Operator:
             state = row['state'] if row else None
             if state == 'recovery_failed':
                 return journal.finish('router_recovery_failed', 'unverified')
+            if state in ('pending', 'confirmed', 'unchanged') and row.get('verified_policy') != candidate:
+                # Older scripts reported reload success even if UCI never saved the edit.
+                self.notify('路由器未提供规则核验记录。不会发出确认，请按原 ID 查询自动回退。')
+                return journal.finish('policy_unverified', 'unverified')
+            if state == 'unchanged':
+                return journal.finish('unchanged', 'unverified')
             if state == 'confirmed':
-                if confirm_sent and candidate == 'sensor-only':
+                if confirm_sent and candidate == 'sensor-only' and row['applied_at']:
                     return journal.finish('confirmed', 'verified')
                 return journal.finish('unexpected_confirmation', 'unverified')
             if state == 'rolled_back':
-                return self.after_rollback(journal, old_boots, stale_with_services, unexpected_flow)
+                demonstrated = stale_with_services and row.get('verified_policy') == candidate
+                return self.after_rollback(journal, old_boots, demonstrated, unexpected_flow)
             if state == 'pending' and row['applied_at']:
                 sample = self.remote.sample()
                 if sample and sample['stale'] and not stale_seen:

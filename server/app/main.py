@@ -10,6 +10,8 @@ import paho.mqtt.client as mqtt
 from waitress import serve
 
 from .config import load
+from .deployment import LOCAL, check_volume, identity
+from .network_plan import warehouse_plan
 from .observations import ObservationReader
 from .state import DEVICE_ID,TOPIC,SCHEMA_VERSION,TelemetryService,iso_timestamp
 
@@ -26,7 +28,11 @@ def version():
 def create_app(store,observation_reader=None):
     app=Flask(__name__)
     observations=observation_reader or ObservationReader(os.environ.get('OBSERVATIONS_DIR'),clock=store.clock)
-    demo_mode=os.environ.get('DEMO_MODE','false').lower() in ('true','1')
+    target = identity()
+    plan = warehouse_plan()
+    mqtt_port = os.environ.get('SIM_MQTT_PORT', '') if target['scene'] == LOCAL else ''
+    if not (mqtt_port.isascii() and mqtt_port.isdigit() and len(mqtt_port) <= 5 and 0 < int(mqtt_port) <= 65535):
+        mqtt_port = ''
 
     @app.after_request
     def response_headers(response):
@@ -55,11 +61,16 @@ def create_app(store,observation_reader=None):
 
     @app.get('/')
     def index():
-        return render_template('index.html',device_id=DEVICE_ID,demo_mode=demo_mode)
+        return render_template('index.html',device_id=DEVICE_ID,plan=plan,mqtt_port=mqtt_port,server_ms=int(store.clock()*1000),
+                               alerts=store.config['alerts'],profile=store.config['profile'],**target)
+
+    @app.get('/api/topology')
+    def topology():
+        return jsonify(plan)
 
     @app.get('/api/status')
     def status():
-        return jsonify(**store.status(),demo_mode=demo_mode)
+        return jsonify(**store.status(),**target)
 
     @app.get('/api/version')
     def app_version():
@@ -74,16 +85,19 @@ def create_app(store,observation_reader=None):
                 'source':'service','observed_at':observed,'evidence':{'subscription_active':current['broker_connected']}},
             'telemetry':{'state':'healthy' if current['data_status']=='online' else 'unknown' if current['data_status']=='awaiting_data' else 'unhealthy',
                 'source':'service','observed_at':observed,'evidence':{'data_status':current['data_status'],
-                    'age_seconds':current['age_seconds'],'last_seen_at':current['last_seen_at']}},
+                    'age_seconds':current['age_seconds'],'last_seen_at':current['last_seen_at'],
+                    'offline_after_seconds':current['offline_after_seconds'],
+                    'counters':{key:current['counters'][key] for key in ('accepted','rejected','duplicates','gaps')}}},
             'storage':{'state':current['storage_state'],'source':'service','observed_at':observed,
                 'evidence':{'last_success_at':current['last_persist_success_at'],'last_error_at':current['last_persist_error_at'],
                             'last_error':current['last_persist_error'],'persist_errors':current['counters']['persist_errors']}}
         }
-        components.update(observations.read())
+        if target['scene'] != LOCAL:
+            components.update(observations.read())
         states={row['state'] for row in components.values()}
         state='unhealthy' if 'unhealthy' in states else 'unknown' if 'unknown' in states else 'healthy'
         return jsonify(observed_at=observed,state=state,components=components,
-                       **store.live_events(),version=version())
+                       **store.live_events(),version=version(),**target)
 
     @app.get('/api/events')
     def events():
@@ -97,8 +111,9 @@ def create_app(store,observation_reader=None):
 
     @app.get('/api/history')
     def history():
-        return jsonify(device_id=DEVICE_ID,readings=store.history(
-            integer('limit',120,1,240),request.args.get('start'),request.args.get('end')))
+        limit=integer('limit',120,1,240)
+        rows=store.history(limit+1,request.args.get('start'),request.args.get('end'))
+        return jsonify(device_id=DEVICE_ID, readings=rows[-limit:], truncated=len(rows)>limit)
 
     @app.get('/api/history/range')
     def history_range():
@@ -173,10 +188,12 @@ def make_client(store):
 
 def main():
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
-    demo_mode=os.environ.get('DEMO_MODE','false').lower() in ('true','1')
-    config=load(os.environ.get('WAREHOUSE_CONFIG_FILE'),demo_mode)
-    store=TelemetryService(os.environ.get('SQLITE_PATH','/data/warehouse.sqlite3'),
-        int(os.environ.get('OFFLINE_AFTER_SECONDS','20')),config=config)
+    target = identity()
+    db_path = os.environ.get('SQLITE_PATH','/data/warehouse.sqlite3')
+    config = load(os.environ.get('WAREHOUSE_CONFIG_FILE'), target['demo_mode'])
+    check_volume(db_path, target)
+    store = TelemetryService(db_path, int(os.environ.get('OFFLINE_AFTER_SECONDS','20')),
+                             config=config, current_only=target['scene'] == LOCAL)
     client=make_client(store)
     client.connect_async(os.environ.get('MQTT_HOST','broker'),int(os.environ.get('MQTT_PORT','1883')),keepalive=15)
     client.loop_start()

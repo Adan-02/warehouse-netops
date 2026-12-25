@@ -16,13 +16,23 @@ def defaults():
         str(Path(os.environ.get('PROGRAMFILES','C:/Program Files'))/'VMware/VMware Workstation/vmrun.exe')]
     vmrun=next((value for value in candidates if value and Path(value).is_file()),'D:/VMware/vmrun.exe')
     roaming=Path(os.environ.get('APPDATA',str(Path.home()/'AppData/Roaming')))
-    return {'schema_version':1,'runtime_dir':str(Path.home()/'Documents/Codex/warehouse-netops-runtime'),
+    return {'schema_version':1,'runtime_dir':str(Path.home()/'Documents/warehouse-netops-runtime'),
         'vmrun':vmrun,'vmware_preferences':str(roaming/'VMware/preferences.ini'),
         'cloud_ssh_alias':'tencent-qq-ops','tools_image':'warehouse-vm-tools:20261119'}
 
 
+def profile_path(path=None):
+    selected = path or os.environ.get('WAREHOUSE_LAB_PROFILE')
+    if selected:
+        return Path(selected)
+    local = PROJECT / '.local/lab.json'
+    if local.is_symlink() or local.exists():
+        return local
+    return Path.home() / '.config/warehouse-netops/lab.json'
+
+
 def load_profile(path=None):
-    source=Path(path or os.environ.get('WAREHOUSE_LAB_PROFILE') or PROJECT/'.local/lab.json')
+    source=profile_path(path)
     value=defaults()
     if source.is_symlink():raise ValueError('Lab profile must not be a symlink')
     if source.exists():

@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sqlite3
 import ssl
@@ -20,6 +21,10 @@ from .common import _bounded_value, iso_time
 
 MAX_ATTEMPTS = 8
 MAX_BODY = 65536
+
+
+class EventCursorMismatch(ValueError):
+    """A changed or incomplete event stream needs an explicit new baseline."""
 
 
 def destination(config):
@@ -100,13 +105,16 @@ def notification(source, event_id, transition, occurred_at, event, change_id=Non
 
 class NotificationState:
     """Durable reachability events, site change cursor and notification outbox."""
-    def __init__(self, path, clock=time.time):
+    def __init__(self, path, clock=time.time, *, read_only=False):
         path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
         if path.is_symlink():
             raise ValueError('Refusing notification database symlink')
         self.path = path
         self.clock = clock
+        if read_only:
+            self.db = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path)
         path.chmod(0o600)
         self.db.execute('PRAGMA journal_mode=WAL')
@@ -139,15 +147,56 @@ CREATE TABLE IF NOT EXISTS remote_events(
         target = destination(webhook)
         return target is not None and self._get('enabled_destination') == target['identity']
 
-    def initialize(self, latest_change_id, webhook):
+    @staticmethod
+    def _position(page):
+        stream, latest = page.get('stream_id', ''), page.get('latest_change_id')
+        if type(latest) is not int or latest < 0:
+            raise ValueError('Invalid latest event cursor')
+        if not isinstance(stream, str) or (stream and not re.fullmatch('[0-9a-f]{32}', stream)):
+            raise ValueError('Invalid event stream ID')
+        if stream:
+            for key in ('after_anchor', 'next_anchor', 'latest_anchor'):
+                marker = page.get(key, '')
+                if marker is not None and (not isinstance(marker, str) or not re.fullmatch('[0-9a-f]{64}', marker)):
+                    raise ValueError('Invalid event change anchor')
+        return stream, latest
+
+    def initialize(self, latest_change_id, webhook, *, stream_id='', anchor=None):
         if type(latest_change_id) is not int or latest_change_id < 0:
             raise ValueError('Invalid latest event cursor')
         target = destination(webhook)
         with self.db:
             self._set('site_cursor', latest_change_id)
+            self._set('site_stream', stream_id)
+            self._set('site_anchor', anchor or '')
+            self._set('event_sync_block', '')
             self._set('enabled_destination', target['identity'] if target else '')
-        # Initial/changed destination starts at the current cursor; old failures
-        # are retained for inspection and never silently sent to a new endpoint.
+        # A new destination starts at the latest cursor. Already queued
+        # deliveries are never redirected to a different destination.
+
+    def review_baseline(self, page, webhook, review_id=None):
+        """Acknowledge only the exact gap, source and latest change inspected."""
+        stream, latest = self._position(page)
+        if not stream:
+            raise ValueError('The site does not identify its event stream')
+        if review_id is not None:
+            self.db.execute('BEGIN IMMEDIATE')
+        try:
+            if not self.initialized(webhook):
+                raise ValueError('No matching enabled destination')
+            fields = {'previous_cursor': self.cursor, 'stream_id': stream, 'latest_change_id': latest,
+                      'previous_block': self._get('event_sync_block') or None}
+            markers = [fields, self._get('enabled_destination'), self._get('site_stream'),
+                       self._get('site_anchor'), page['latest_anchor']]
+            expected = hashlib.sha256(json.dumps(markers, sort_keys=True).encode()).hexdigest()
+            if review_id is not None:
+                if not fields['previous_block'] or review_id != expected:
+                    raise ValueError('The cursor is not blocked or the reviewed baseline has changed')
+                self.initialize(latest, webhook, stream_id=stream, anchor=page['latest_anchor'])
+            return dict(fields, review_id=expected, accepted=review_id is not None)
+        finally:
+            if self.db.in_transaction:
+                self.db.rollback()
 
     def _enqueue(self, identity, payload, target):
         if len(payload.encode()) > MAX_BODY:
@@ -156,30 +205,54 @@ CREATE TABLE IF NOT EXISTS remote_events(
             (identity, payload, target['identity'], 'pending', self.clock(), self.clock()))
 
     def accept_changes(self, value, webhook):
+        blocked = self._get('event_sync_block')
+        if blocked:
+            raise EventCursorMismatch(blocked)
         target = destination(webhook)
-        latest = value.get('latest_change_id')
+        stream, latest = self._position(value)
         rows = value.get('changes')
-        if type(latest) is not int or latest < 0 or not isinstance(rows, list) or len(rows) > 200:
+        if not isinstance(rows, list) or len(rows) > 200:
             raise ValueError('Invalid event change response')
         if target is None or not self.initialized(webhook):
-            self.initialize(latest, webhook)
+            self.initialize(latest, webhook, stream_id=stream, anchor=value.get('latest_anchor'))
             return 0
         cursor = self.cursor
-        accepted = 0
+        source, anchor = self._get('site_stream'), self._get('site_anchor')
+        ids = [row.get('change_id') for row in rows if isinstance(row, dict)]
+        if len(ids) != len(rows) or any(type(x) is not int or x > latest for x in ids):
+            raise ValueError('Invalid event change ID')
+        if source and stream != source:
+            blocked = 'stream_changed'
+        elif latest < cursor:
+            blocked = 'cursor_rewound'
+        elif anchor and value.get('after_anchor') and value['after_anchor'] != anchor:
+            blocked = 'cursor_reused'
+        elif (not ids and cursor < latest) or any(x != cursor+i for i, x in enumerate(ids, 1)):
+            blocked = 'changes_missing'
+        if blocked:
+            # Persist the break before queuing any part of a suspect page.
+            with self.db:
+                self._set('event_sync_block', blocked)
+            raise EventCursorMismatch(blocked)
+        next_id = ids[-1] if ids else cursor
+        advertised = value.get('next_after_id', next_id)
+        if type(advertised) is not int or advertised != next_id:
+            raise ValueError('Event page cursor differs from accepted rows')
+        if stream and rows and (not value['next_anchor'] or
+                (next_id == latest and value['next_anchor'] != value['latest_anchor'])):
+            raise ValueError('Event page has no consistent final anchor')
         with self.db:
             for row in rows:
-                change_id = row.get('change_id')
-                if type(change_id) is not int or not cursor < change_id <= latest:
-                    raise ValueError('Event changes must be ordered after the durable cursor')
-                identity, payload = notification('site', row.get('event_id'), row.get('transition'), row.get('occurred_at'), row.get('event'), change_id)
+                identity, payload = notification('site', row.get('event_id'), row.get('transition'),
+                                                 row.get('occurred_at'), row.get('event'), row['change_id'])
                 self._enqueue(identity, payload, target)
-                cursor = change_id
-                accepted += 1
-            advertised = value.get('next_after_id', cursor)
-            if advertised != cursor:
-                raise ValueError('Event page cursor differs from accepted rows')
-            self._set('site_cursor', cursor)
-        return accepted
+            self._set('site_cursor', next_id)
+            self._set('site_stream', stream)
+            # A first empty page after an upgrade can still identify the old
+            # position. A retained cursor can outlive the row after cleanup.
+            if stream and value['next_anchor']:
+                self._set('site_anchor', value['next_anchor'])
+        return len(rows)
 
     def observe_remote(self, reachable, webhook):
         """Persist cloud-side unreachability independently of the site DB."""
@@ -223,7 +296,8 @@ CREATE TABLE IF NOT EXISTS remote_events(
 
     def summary(self):
         rows = self.db.execute('SELECT status,count(*) FROM deliveries GROUP BY status').fetchall()
-        return {'cursor': self.cursor, 'deliveries': dict(rows), 'remote_event_active': self.db.execute("SELECT count(*) FROM remote_events WHERE state='active'").fetchone()[0] > 0}
+        return {'cursor': self.cursor, 'deliveries': dict(rows), 'event_sync_block': self._get('event_sync_block') or None,
+                'remote_event_active': self.db.execute("SELECT count(*) FROM remote_events WHERE state='active'").fetchone()[0] > 0}
 
     def recent_remote_events(self, limit=5):
         if not 1<=limit<=10:raise ValueError('Remote event summary limit is out of range')

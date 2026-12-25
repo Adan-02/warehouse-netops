@@ -1,9 +1,4 @@
-"""Install only the owned read-only observers; no network rules are changed.
-
-`prepare` emits a private deterministic code bundle without remote actions.
-`install` uses the already pinned Guangzhou/service maintenance transport and
-local router COM1. Existing application/SSH/WireGuard services are not restarted.
-"""
+"""Prepare the observer bundle and install via maintenance SSH and router COM1."""
 from __future__ import annotations
 
 import argparse
@@ -197,7 +192,7 @@ def summarize_cycle(value, target, now):
     stages=value.get('stages',{})
     if not isinstance(stages,dict):stages={}
     allowed_reasons={'ok','recorded','accepted','receiver_rejected','report_transport_failed',
-        'synchronized','event_http_not_200','event_sync_failed','webhook_disabled','delivery_failed',
+        'synchronized','event_http_not_200','event_sync_failed','event_cursor_mismatch','webhook_disabled','delivery_failed',
         'retry_pending','completed','dispatch_failed','backup_failed','notification_state_unavailable',
         'service_unreachable','wireguard_unavailable','router_observation_unavailable','router_network_unhealthy'}
     for name in ('probe','reachability','report','event_sync','dispatch','maintenance'):

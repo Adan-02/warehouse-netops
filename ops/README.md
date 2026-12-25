@@ -9,6 +9,8 @@
 
 每 10 秒采集一次，单次探测超时 3 秒。每个快照带观测来源与时间，接收端设置自己的接收时间；35 秒没有新快照时，看板将该观测视为未知。WAN 接口、握手记录与实际 HTTP 可达性分别显示。
 
+现场观测用 OpenWrt 返回的 `l3_device` 精确匹配 IPv4 默认路由，可区分 PPP、VLAN 与物理端口。接口已启用却缺少有效设备名时，WAN 显示未知。拒绝计数为 `null` 表示缺少对应链的有效计数器，读到零时显示 0。远端收到 HTTP 503 和没有响应会分开显示。
+
 ## 安装与检查
 
 在项目根目录运行：
@@ -25,7 +27,7 @@ python virtualization/install_observers.py status
 
 现场快照位于 `/var/lib/warehouse-netops-observer/observations/local.json` 与 `remote.json`，看板只读挂载该目录。观测私钥留在相应观测主机，不进入容器。路由器 SSH 身份只能调用固定诊断命令；回送身份只能向固定接收器提交有界 JSON。
 
-服务镜像的 SSH `AllowUsers` 保持原来的 `warehouse`。广州回送使用一把独立的 reporter key，限定来源为运维隧道地址、禁用转发和 PTY，并强制执行固定接收包装器。包装器核对协议与来源后立即降权到 `warehouse-observer`，由无 sudo／Docker 权限的进程写入快照；它不提供维护账号的交互能力。
+服务镜像的 SSH `AllowUsers` 保持原来的 `warehouse`。广州回送使用一把独立的 reporter key，限定来源为运维隧道地址、禁用转发和 PTY，并强制执行固定接收包装器。包装器核对协议与来源后立即降权到 `warehouse-observer`，由无 sudo／Docker 权限的进程写入快照。
 
 | 通信 | 登录身份和密钥 | 固定命令与执行身份 |
 | --- | --- | --- |
@@ -77,6 +79,21 @@ python virtualization/install_observers.py status
 通知游标、发送队列与广州独立观测到的远程故障存放在私有 SQLite 中。事件入队与游标前进在同一事务完成，故障恢复也有独立的变化记录。断 WAN 时现场无法收到广州新快照，广州仍可记录自己的不可达事件；恢复后快照附带最近的远程故障时间。
 
 每日生成一致性备份并保留最近 7 份，已关闭远程事件和已完成发送记录保留 180 天。正在发送、重试和活动故障不因清理而删除。私钥、主机身份记录和 Webhook 配置单独保管，不放入 Git。
+
+### 事件同步中断后的处理
+
+每个服务数据库在 `schema_meta` 中保存独立的 `event_stream_id`。恢复同库备份时此值不变。启用通知后，观测器核对事件流、持久游标、编号连续性，以及对应变化记录的摘要。
+
+遇到 `event_cursor_mismatch`，新事件暂停入队，既有队列和游标保留。私有诊断的 `event_sync_block` 区分换库、游标回退、编号复用和记录缺口。先核对站点、版本、恢复记录和通知备份。误连其他站点应先纠正连接。清理过旧事件也可能造成缺口，需人工核对未发送记录。
+
+在远端维护窗口内，用观测账号进入安装目录。第一条查看原游标、服务端事件流标识与最新编号。第二条会把已核对的缺口标为已处理，**跳过缺口内的历史通知**。需先备份队列、核清缺口并决定是否另行补报，再把 `REVIEW_ID` 替换为第一条返回的 `review_id`。两条命令均不派发通知。
+
+```sh
+python3 -m ops.observer guangzhou --config "$CONFIG" --inspect-event-baseline
+python3 -m ops.observer guangzhou --config "$CONFIG" --accept-event-baseline REVIEW_ID
+```
+
+`CONFIG` 为上文的私有配置路径。第二条会重新读取服务端，仅当目标已启用、同步仍被阻止且来源、游标和变化记录均与复核结果一致时才更新。下一轮观测从新游标之后继续。
 
 ## 测试
 

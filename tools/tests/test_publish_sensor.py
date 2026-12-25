@@ -81,6 +81,10 @@ class PublisherTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             publisher.parse_arguments(["--credentials-file", "private.env"])
 
+    def test_only_finite_batches_can_skip_the_pacing_delay(self):
+        args = self.arguments("--count", "5", "--interval", "0")
+        self.assertEqual((args.count, args.interval), (5, 0))
+
     def fake_mqtt(self, *, publish_denied=False, connect_denied=False, unacknowledged=False):
         owner = self
         reason = lambda denied: types.SimpleNamespace(is_failure=denied)

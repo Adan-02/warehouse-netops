@@ -66,7 +66,7 @@ class Site:
         state = ('confirmed' if self.confirmed else
                  'rolled_back' if self.now - self.started >= 180 else 'pending')
         return {'id': identifier, 'candidate': self.candidate, 'state': state,
-                'applied_at': EPOCH.isoformat(),
+                'verified_policy': self.candidate, 'applied_at': EPOCH.isoformat(),
                 'restored_at': EPOCH.isoformat() if state == 'rolled_back' else None}
 
     def sleep(self, seconds):
@@ -107,6 +107,27 @@ class WorkflowTests(unittest.TestCase):
         self.site.lose_start = self.site.lose_confirm = True
         self.assertEqual(self.exercise('sensor-only')['outcome'], 'confirmed')
         self.assertEqual((self.site.start_calls, self.site.confirm_calls), (1, 1))
+
+    def test_legacy_router_with_timestamp_but_no_policy_cannot_confirm(self):
+        original = self.site.router
+
+        def legacy(*args):
+            row = original(*args)
+            row.pop('verified_policy')
+            return row
+
+        self.site.router = legacy
+        self.assertEqual(self.exercise('sensor-only')['outcome'], 'policy_unverified')
+        self.assertEqual(self.site.confirm_calls, 0)
+
+    def test_no_change_is_not_a_verified_trial(self):
+        self.site.router = lambda *args: {
+            'id': IDENTIFIER, 'candidate': 'sensor-only', 'state': 'unchanged',
+            'applied_at': None, 'restored_at': None, 'verified_policy': 'sensor-only'}
+        report = self.exercise('sensor-only')
+        self.assertEqual(report['outcome'], 'unchanged')
+        self.assertEqual(report['business'], 'unverified')
+        self.assertFalse(any(event['event'] == 'confirm_requested' for event in report['timeline']))
 
     def test_old_live_stream_cannot_confirm(self):
         self.site.never_restart = True

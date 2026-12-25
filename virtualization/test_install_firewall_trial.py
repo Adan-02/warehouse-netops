@@ -70,7 +70,7 @@ class InstallerTests(unittest.TestCase):
             source = source.replace('PATH=/usr/sbin:', 'PATH=' + str(root / 'bin') + ':/usr/sbin:')
             (root / 'setup.sh').write_text(source)
             for name, contents in {
-                'id': 'echo 0', 'uci': ':', 'fw4': ':', 'ubus': ':', 'jsonfilter': 'echo true'
+                'id': 'echo 0', 'uci': ':', 'fw4': ':', 'nft': 'exit 1', 'ubus': ':', 'jsonfilter': 'echo true'
             }.items():
                 helper = root / 'bin' / name
                 helper.write_text('#!/bin/sh\n' + contents + '\n')

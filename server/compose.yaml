@@ -56,6 +56,6 @@ services:
       start_period: 10s
 volumes:
   broker_data:
-    name: ${WAREHOUSE_VOLUME_PREFIX:-warehouse-netops}_broker_data
+    name: ${WAREHOUSE_VOLUME_PREFIX:-${COMPOSE_PROJECT_NAME}}_broker_data
   dashboard_data:
-    name: ${WAREHOUSE_VOLUME_PREFIX:-warehouse-netops}_dashboard_data
+    name: ${WAREHOUSE_VOLUME_PREFIX:-${COMPOSE_PROJECT_NAME}}_dashboard_data

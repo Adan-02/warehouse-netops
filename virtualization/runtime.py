@@ -1,4 +1,4 @@
-"""Local VMware lab artifacts. Never connects to either cloud server."""
+"""Local VMware lab artifacts."""
 from __future__ import annotations
 
 import hashlib

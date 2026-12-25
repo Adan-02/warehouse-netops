@@ -1,9 +1,4 @@
-"""Verify the virtual lab through COM1; no management network is introduced.
-
-Only baseline is implemented. Fault phases deliberately return "unsupported"
-without opening a console or changing anything. This checks TCP policy and the
-read-only HTTP API, not authenticated MQTT publication or physical networking.
-"""
+"""Check VMware TCP policy and dashboard HTTP responses over COM1."""
 
 from __future__ import annotations
 
@@ -14,13 +9,13 @@ from pathlib import Path
 import sys
 
 try:
-    from .lab_topology import ADDRESSES,GATEWAYS,PORTS,POLICY,NOT_VERIFIED
+    from .lab_topology import ADDRESSES,GATEWAYS,PORTS,POLICY
     from .probes import (ProtocolError,extract_json,encoded_python,guest_script,
         extract_nft,rules_from_nft,rules_fingerprint,packet_count,targets,
         deny_counter_evidence,network_ready)
     from .lab_session import LabSession
 except ImportError:
-    from lab_topology import ADDRESSES,GATEWAYS,PORTS,POLICY,NOT_VERIFIED
+    from lab_topology import ADDRESSES,GATEWAYS,PORTS,POLICY
     from probes import (ProtocolError,extract_json,encoded_python,guest_script,
         extract_nft,rules_from_nft,rules_fingerprint,packet_count,targets,
         deny_counter_evidence,network_ready)
@@ -47,7 +42,6 @@ class MatrixRunner(LabSession):
             add("router_fw4_check", "pass" if before["fw4_check_exit"] == 0 else "failed", {"exit_code": before["fw4_check_exit"], "fingerprint": before["fingerprint"]})
             report["router_initial_rules"] = before["rules"]
             if any(item["status"] != "pass" for item in report["checks"]):
-                report["interpretation"] = "Baseline prerequisites are not satisfied; no port-policy conclusion was drawn."
                 return finish_report(report)
             for role in POLICY:
                 http = {}
@@ -79,14 +73,17 @@ class MatrixRunner(LabSession):
                     report["telemetry_freshness"] = {"observed": data.get("data_status"), "required": require_fresh, "origin_not_authenticated_by_this_check": True}
                     if require_fresh:
                         add("office_telemetry_fresh", "pass" if data.get("data_status") == "online" else "failed", report["telemetry_freshness"])
-            report["interpretation"] = "TCP rejection is accepted only alongside verified target listeners, correct source interfaces, stable fw4 rules and increased source-zone-reachable deny counters. Authenticated MQTT publication needs separate evidence."
         except Exception as error:
-            add("console_evidence_collection", "inconclusive", {"stage": self.collection_stage, "error_type": type(error).__name__, "detail": str(error) if isinstance(error, ProtocolError) else "Console transport or dependency unavailable.", "action": "Inspect the indicated VM console and dependencies; arbitrary console output is not exported."})
+            add("console_evidence_collection", "inconclusive", {"stage": self.collection_stage, "error_type": type(error).__name__, "detail": str(error) if isinstance(error, ProtocolError) else "Console transport or dependency unavailable.", "action": "Inspect the indicated VM console and dependencies."})
         return finish_report(report)
 
 
 def new_report(phase):
-    return {"observed_at": datetime.now(timezone.utc).isoformat(), "phase": phase, "scope": "VMware wired virtual zones; COM1-driven TCP/HTTP checks", "destination": ADDRESSES["service"], "checks": [], "not_verified": list(NOT_VERIFIED), "mutated_hosts": [], "cloud_or_us_accessed": False}
+    return {
+        "observed_at": datetime.now(timezone.utc).isoformat(), "phase": phase,
+        "scope": "VMware TCP/HTTP", "destination": ADDRESSES["service"],
+        "checks": [], "mutated_hosts": [], "cloud_or_us_accessed": False,
+    }
 
 
 def finish_report(report):
@@ -100,11 +97,11 @@ def main(argv=None, console_factory=None):
     parser = argparse.ArgumentParser(description="通过本地 COM1 控制台验证虚拟仓库访问矩阵")
     parser.add_argument("--phase", choices=("baseline", "broker-stop", "wan-disconnect", "restore"), default="baseline")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--require-fresh", action="store_true", help="额外要求看板的模拟数据保持 online；不等于验证 MQTT 发布身份")
+    parser.add_argument("--require-fresh", action="store_true", help="要求看板的模拟数据保持 online")
     args = parser.parse_args(argv)
     if args.phase != "baseline":
         report = new_report(args.phase)
-        report.update(status="unsupported", passed=False, interpretation="Fault phases are not implemented. No console was opened and no fault action was attempted.")
+        report.update(status="unsupported", passed=False, action="Use check_faults.py for fault checks.")
         exit_code = 2
     else:
         if console_factory is None:

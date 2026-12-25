@@ -192,7 +192,7 @@ print(json.load(sys.stdin)['release']['target'])
         self.assertTrue((stage / ".rolled-back").exists())
         self.assertFalse(LOCK.exists())
         self.assertEqual(CALLS.read_text().splitlines(),
-                         ["network reload", "dnsmasq restart", "odhcpd restart", "firewall restart"])
+                         ["network reload", "dnsmasq restart", "odhcpd restart", "firewall reload"])
 
     def test_reload_failure_attempts_every_recovery_service_and_retry_works(self) -> None:
         stage = self.prepare()
@@ -200,7 +200,7 @@ print(json.load(sys.stdin)['release']['target'])
         self.assertNotEqual(result.returncode, 0)
         self.assert_original()
         self.assertTrue((stage / ".rollback-failed").exists())
-        for service in ("network reload", "dnsmasq restart", "odhcpd restart", "firewall restart"):
+        for service in ("network reload", "dnsmasq restart", "odhcpd restart", "firewall reload"):
             self.assertEqual(CALLS.read_text().splitlines().count(service), 2)
         self.assertFalse(LOCK.exists())
         retry = self.run_script("rollback", str(stage))
@@ -212,6 +212,8 @@ print(json.load(sys.stdin)['release']['target'])
         result = self.run_script("apply", str(stage))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((stage / ".applied").exists())
+        self.assertIn("firewall reload", CALLS.read_text().splitlines())
+        self.assertNotIn("firewall restart", CALLS.read_text().splitlines())
         self.assertEqual(ACTIVE.read_text().strip(), str(stage))
         self.assertFalse(LOCK.exists())
         for name in self.original:

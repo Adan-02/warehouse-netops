@@ -5,7 +5,22 @@ $taskPrincipal = [Security.Principal.WindowsPrincipal]::new($taskIdentity)
 if (-not $taskPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run this script from an administrator PowerShell; no action has been taken.'
 }
-$taskRuntime = Join-Path $env:USERPROFILE 'Documents\Codex\warehouse-netops-runtime\vms\'
+$profileFile = $env:WAREHOUSE_LAB_PROFILE
+if (-not $profileFile) {
+    $profileFile = Join-Path (Split-Path -Parent $PSScriptRoot) '.local\lab.json'
+    if (-not (Test-Path -LiteralPath $profileFile)) {
+        $profileFile = Join-Path $env:USERPROFILE '.config\warehouse-netops\lab.json'
+    }
+}
+$labRoot = Join-Path $env:USERPROFILE 'Documents\warehouse-netops-runtime'
+if ($env:WAREHOUSE_LAB_PROFILE -or (Test-Path -LiteralPath $profileFile)) {
+    $settings = Get-Content -LiteralPath $profileFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($settings.runtime_dir) {
+        $labRoot = [Environment]::ExpandEnvironmentVariables($settings.runtime_dir)
+        if ($labRoot -notmatch '^[A-Za-z]:[\\/]') { throw 'Expected an absolute lab directory.' }
+    }
+}
+$taskRuntime = [IO.Path]::GetFullPath((Join-Path $labRoot 'vms')) + '\'
 $taskList = & 'D:\VMware\vmrun.exe' list
 if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect running VMware guests.' }
 $taskForeign = @($taskList | Select-Object -Skip 1 | Where-Object {

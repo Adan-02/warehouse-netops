@@ -6,7 +6,7 @@
 
 在办公 VM 的 Firefox 打开 `http://192.168.30.10:8080`，找到最后采样时间和数据状态。在 Windows 打开两个 PowerShell 窗口，都进入项目根目录。左窗口扮演广州网管，右窗口通过 VMware 串口操作 IoT 采集器。
 
-先在左窗口执行只读预检。它从广州经过 WireGuard 读仓内服务。开始前，写下你的预测：收窄来源后，能打开网页和能收到新采样分别需要哪条网络路径？
+先在左窗口执行只读预检。它从广州经过 WireGuard 读仓内服务。记录变更前的 HTTP 状态、采样时间和序号。
 
 ```powershell
 python -m virtualization.firewall_trial preflight
@@ -22,7 +22,7 @@ python -m virtualization.firewall_trial preflight
 python -m virtualization.firewall_trial start sensor-only
 ```
 
-收到提示后，在右窗口**执行一次**下面的命令。模拟采集器会创建新的 MQTT 连接和新的启动标识。此操作只重启 IoT VM 上的模拟发布进程。
+收到提示后，在右窗口**执行一次**下面的命令。IoT VM 上的模拟采集器将重新启动，创建新的 MQTT 连接和启动标识。
 
 ```powershell
 python virtualization/console_run.py iot 'sudo -n systemctl restart warehouse-sensor-sim'
@@ -32,7 +32,7 @@ python virtualization/console_run.py iot 'sudo -n systemctl restart warehouse-se
 
 ## 第二轮：误关 MQTT 放行规则
 
-第一轮结束后，再预测网页、采样时间和路由器会各自发生什么。左窗口执行演练命令，收到重连提示后，在右窗口再执行一次同样的重启命令。
+左窗口执行演练命令，收到重连提示后，在右窗口再执行一次同样的重启命令。
 
 ```powershell
 python -m virtualization.firewall_trial start demo-block --exercise
@@ -40,10 +40,10 @@ python -m virtualization.firewall_trial start demo-block --exercise
 
 保持办公看板打开，观察最后采样时间。约 20 秒没有新读数，数据状态会变为过期。180 秒确认窗口到期后，路由器自行恢复本次变更前的规则；模拟发布器由 systemd 自动重试。分别记录规则恢复和新读数到达的时间。右窗口只需重启一次。
 
-## 如何读结果
+## 结果核对
 
-随时可用 `python -m virtualization.firewall_trial status <变更编号>` 查询。若终端意外关闭，用原编号查询；新开一笔试用无法找回原来的过程。终端关闭期间缺少的看板观察应记作未知。每轮证据保存在项目的 `evidence/` 目录，个人预测和复盘写入 `.local/learning/RECORD.md`。
+用 `python -m virtualization.firewall_trial status <变更编号>` 查询进度，意外断线后沿用原编号。`unchanged` 表示初始配置已符合目标，`verified_policy` 记录已核对的候选策略。每轮证据保存在 `evidence/`。
 
 如果看到 `recovery_failed`，停止本轮演练，从路由器的 VMware 控制台核查当前防火墙及 `/etc/warehouse-firewall-trial/<变更编号>/original`。路由器会保留备份并阻止新的试用。若只有 Windows 到广州断连，先等本地回退窗口结束，连回管理通道后按原编号查询。
 
-复盘时回答一个问题：如果看板网页始终可用，你从哪两个不同的位置知道防火墙规则恢复了、采集业务也恢复了？
+在路由器核对恢复的防火墙规则，在服务机核对最新采样序号和入库时间。

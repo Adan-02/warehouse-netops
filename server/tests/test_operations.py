@@ -1,4 +1,5 @@
 """Behavior-level tests for durable incidents, data quality and diagnosis."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -161,6 +162,40 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(event['state'],'interrupted')
         self.assertEqual(event['end_reason'],'observation_interrupted')
         self.assertEqual(self.store.event_changes()['changes'][-1]['transition'],'interrupted')
+
+    def test_event_stream_and_cursor_anchor_survive_restart_but_not_a_new_database(self):
+        self.store.tick()
+        initial = self.store.event_changes()
+        self.assertRegex(initial['stream_id'], r'^[0-9a-f]{32}$')
+        self.assertIsNone(initial['after_anchor'])
+        self.assertRegex(initial['latest_anchor'], r'^[0-9a-f]{64}$')
+        self.assertEqual(initial['next_anchor'], initial['latest_anchor'])
+        self.store.close()
+        self.store = self.open()
+        client = create_app(self.store).test_client()
+        following = client.get('/api/event-changes?after_id='+str(initial['latest_change_id'])).json
+        self.assertEqual(following['stream_id'], initial['stream_id'])
+        self.assertEqual(following['after_anchor'], initial['latest_anchor'])
+        other = TelemetryStore(Path(self.temp.name)/'new.db', current_only=True)
+        try:
+            self.assertNotEqual(other.event_changes()['stream_id'], initial['stream_id'])
+        finally:
+            other.close()
+
+    def test_same_event_recovered_or_interrupted_at_same_id_yields_distinct_anchors(self):
+        self.store.tick()
+        copy = Path(self.temp.name)/'restored.db'
+        with closing(sqlite3.connect(copy)) as backup:
+            self.store.db.backup(backup)
+        self.store.set_mqtt_subscription_active(True)
+        self.store.tick()
+        before = self.store.event_changes()
+        with closing(TelemetryStore(copy,clock=lambda:self.now)) as restored:
+            after = restored.event_changes()
+        for field in ('latest_change_id','stream_id'):
+            self.assertEqual(before[field], after[field])
+        self.assertEqual(before['changes'][-1]['event_id'], after['changes'][-1]['event_id'])
+        self.assertNotEqual(before['latest_anchor'], after['latest_anchor'])
 
     def test_events_default_is_recent_and_explicit_cursor_is_ascending(self):
         for _ in range(4):
@@ -329,16 +364,22 @@ class ConfigurationTests(unittest.TestCase):
 class ObservationTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
         self.directory=Path(self.temp.name)
         self.now=1700000000.0
         self.reader=ObservationReader(self.directory,clock=lambda:self.now)
 
-    def tearDown(self):self.temp.cleanup()
+    def health_client(self):
+        store = TelemetryStore(self.directory/'test.db', clock=lambda:self.now)
+        self.addCleanup(store.close)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return create_app(store, self.reader).test_client()
 
-    def write(self,filename='local.json',observer='site',component='wan',state='healthy',received=None):
+    def write(self,filename='local.json',observer='site',component='wan',state='healthy',received=None,extra=None):
         stamp=self.now if received is None else received
         value={'schema_version':1,'observer_id':observer,'observed_at':iso_timestamp(stamp),
                'received_at':iso_timestamp(stamp),'components':{component:{'state':state,'observed_at':iso_timestamp(stamp),'evidence':{'up':True}}}}
+        value['components'].update(extra or {})
         target=self.directory/filename
         target.write_text(json.dumps(value))
         os.utime(target,(stamp,stamp))
@@ -363,6 +404,10 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(self.reader.read()['wan']['state'],'unknown')
         self.write(received=self.now+60)
         self.assertEqual(self.reader.read()['wan']['state'],'unknown')
+        for offset in (-36, 1):
+            target = self.write(received=self.now+offset)
+            os.utime(target, (self.now, self.now))
+            self.assertEqual(self.reader.read()['wan']['evidence']['reason'], 'snapshot_expired')
         (self.directory/'local.json').write_text('x'*32769)
         self.assertEqual(self.reader.read()['wan']['state'],'unknown')
 
@@ -372,6 +417,52 @@ class ObservationTests(unittest.TestCase):
         values=self.reader.read()
         self.assertEqual(values['wireguard']['state'],'healthy')
         self.assertEqual(values['remote_wireguard']['state'],'unhealthy')
+
+    def test_bad_component_is_isolated_and_health_stays_valid_json(self):
+        client = self.health_client()
+        row = {'state':'healthy', 'observed_at':iso_timestamp(self.now), 'evidence':{}}
+        invalid = [dict(row, observed_at=stamp) for stamp in
+                   ('sensitive-value', None, iso_timestamp(self.now+6), iso_timestamp(self.now-36))]
+        invalid.extend(dict(row, evidence=evidence) for evidence in (
+            {'age':float('nan')}, {'age':float('inf')}, {'bad':'\ud800'},
+            {'nested':[[[[[[['sensitive-value']]]]]]]},
+            {'nested':[{'access_token':'sensitive-value'}]}, {'note':'-----BEGIN PRIVATE KEY-----'},
+        ))
+        for bad in invalid:
+            with self.subTest(bad=bad):
+                self.write(component='wireguard', extra={'wan':bad})
+                self.write('remote.json', 'guangzhou', 'remote_http', 'unhealthy', extra={'wireguard':bad})
+                response = client.get('/api/health')
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn(b'sensitive-value', response.data)
+                rows = response.json['components']
+                json.dumps(rows, ensure_ascii=False, allow_nan=False).encode('utf-8')
+                self.assertEqual(rows['wireguard']['state'], 'healthy')
+                self.assertEqual(rows['remote_http']['state'], 'unhealthy')
+                for key in ('wan', 'remote_wireguard'):
+                    self.assertEqual(rows[key]['state'], 'unknown')
+                    self.assertEqual(rows[key]['evidence'], {'reason':'component_expired_or_invalid'})
+
+    def test_unreadable_snapshot_cannot_echo_exceptions_or_break_other_observer(self):
+        client = self.health_client()
+        self.write('remote.json', 'guangzhou', 'remote_http')
+        target = self.directory/'local.json'
+        bad_header = '{"schema_version":1,"observer_id":"site","received_at":"sensitive-value"'
+        for payload in (bad_header+'}', bad_header+',"nested":'+'['*2000+']'*2000+'}'):
+            target.write_text(payload)
+            os.utime(target, (self.now, self.now))
+            response = client.get('/api/health')
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn(b'sensitive-value', response.data)
+            rows = response.json['components']
+            self.assertEqual(rows['wan']['evidence'], {'reason':'invalid_or_unavailable_snapshot'})
+            self.assertEqual(rows['remote_http']['state'], 'healthy')
+
+    def test_nullable_counters_and_sender_clock_tolerance_survive_validation(self):
+        counters = {'iot_denied_packets':None, 'office_denied_packets':0}
+        row = {'state':'healthy', 'observed_at':iso_timestamp(self.now+5), 'evidence':{'counters':counters}}
+        self.write(component='wireguard', extra={'wan':row})
+        self.assertEqual(self.reader.read()['wan']['evidence'], {'counters':counters})
 
     def test_symlink_is_rejected(self):
         original=self.write('real.json')

@@ -1,4 +1,4 @@
-"""Pure unit tests; no named pipe, VM, broker or cloud is contacted."""
+"""Unit tests for the access matrix."""
 
 from contextlib import redirect_stdout
 import copy
@@ -86,7 +86,9 @@ class MatrixTests(unittest.TestCase):
         report = FakeRunner().baseline(require_fresh=True)
         self.assertTrue(report["passed"])
         self.assertFalse(report["cloud_or_us_accessed"])
-        self.assertIn("authenticated MQTT publish from IoT", report["not_verified"])
+        self.assertEqual(report["telemetry_freshness"]["observed"], "online")
+        self.assertNotIn("not_verified", report)
+        self.assertNotIn("interpretation", report)
 
     def test_deny_counter_in_reachable_leaf_chain(self):
         before = [

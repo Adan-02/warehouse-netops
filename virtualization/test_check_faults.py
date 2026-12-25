@@ -1,5 +1,6 @@
 """No VMs, SSH clients, cloud endpoints, or real fault commands are used here."""
 import contextlib
+from datetime import datetime, timezone
 import http.server
 import io
 import json
@@ -86,6 +87,9 @@ class FakeRunner(faults.FaultRunner):
                 "device_id": "cabinet-01", "broker_connected": not broker_down,
                 "data_status": "stale" if broker_down and elapsed >= 20 else "online",
                 "demo_mode": True, "seq": seq,
+                "scene": "legacy", "instance_id": None, "boot_id": "a" * 32,
+                "storage_state": "healthy",
+                "last_seen_at": datetime.fromtimestamp(1700000000 + seq * 5, timezone.utc).isoformat(),
                 "age_seconds": elapsed if broker_down else 0.1,
                 "offline_after_seconds": 20,
             },
@@ -165,6 +169,94 @@ class FaultTests(unittest.TestCase):
         report = runner.run("wan-disconnect")
         self.assertEqual(report["status"], "inconclusive")
         self.assertEqual(runner.inject_count, 0)
+
+    def test_untrusted_or_incomplete_baseline_never_injects(self):
+        for changes in ({"boot_id": None}, {"boot_id": "b" * 32}, {"storage_state": None},
+                        {"storage_state": "unhealthy"}, {"device_id": "other"}, {"scene": None},
+                        {"scene": "local-demo"}, {"instance_id": "b" * 32}, {"last_seen_at": None},
+                        {"last_seen_at": "bad"}, {"last_seen_at": "2026-12-01T09:00:00"},
+                        # Same instant as the first reading, displayed in a different zone.
+                        {"last_seen_at": "2023-11-15T06:21:40+08:00"}):
+            with self.subTest(changes=changes):
+                runner = FakeRunner()
+                first, second = runner.sample(faults.OFFICE_IP), runner.sample(faults.OFFICE_IP)
+                second["data"].update(seq=101, last_seen_at="2023-11-14T22:21:45Z")
+                second["data"].update(changes)
+                runner.local_probe = mock.Mock(side_effect=[first, second])
+                report = runner.run("broker-stop")
+                self.assertEqual(report["status"], "inconclusive")
+                self.assertEqual(runner.inject_count, 0)
+                self.assertFalse(report["restoration"]["required"])
+
+    def test_wan_requires_progress_inside_a_single_healthy_stream(self):
+        for changes in ({"boot_id": "b" * 32}, {"scene": "local-demo"}, {"storage_state": "unhealthy"},
+                        {"last_seen_at": None}, {"last_seen_at": "2020-10-10T00:00:00Z"}, {"seq": 10}):
+            with self.subTest(changes=changes):
+                runner = FakeRunner()
+                original = runner.local_probe
+
+                def interrupted():
+                    sample = original()
+                    if runner.probe_count == 4:  # One bad intermediate observation.
+                        sample["data"].update(changes)
+                    return sample
+
+                runner.local_probe = interrupted
+                report = runner.run("wan-disconnect")
+                self.assertFalse(report["passed"])
+                self.assertTrue(report["restoration"]["verified"])
+
+    def test_progress_before_wan_window_is_insufficient(self):
+        runner = FakeRunner()
+        original = runner.local_probe
+
+        def frozen_during_outage():
+            sample = original()
+            if runner.fault:
+                sample["data"].update(seq=102, last_seen_at="2023-11-14T22:21:50Z")
+            return sample
+
+        runner.local_probe = frozen_during_outage
+        report = runner.run("wan-disconnect")
+        check = next(item for item in report["checks"] if item["name"] == "local_sampling_survives_wan_loss")
+        self.assertEqual(check["status"], "failed")
+        self.assertEqual(check["evidence"]["seq_before"], 102)
+        self.assertTrue(report["restoration"]["verified"])
+
+    def test_wan_must_be_down_at_both_window_boundaries(self):
+        for start, end in ((True, False), (False, True)):
+            with self.subTest(start=start, end=end):
+                runner = FakeRunner()
+                runner.wan_state = mock.Mock(side_effect=[{"up": up} for up in (True, start, end, True)])
+                report = runner.run("wan-disconnect")
+                self.assertFalse(report["passed"])
+                self.assertTrue(report["restoration"]["verified"])
+                self.assertEqual(runner.wan_state.call_count, 4)
+
+    def test_recovery_cannot_combine_successes_from_different_rounds(self):
+        runner = FakeRunner(cloud=True)
+        local, cloud = runner.local_probe, runner.cloud_probe
+        first = True
+
+        def recovering_local():
+            sample = local()
+            if runner.restore_attempts and first:
+                sample["data"]["broker_connected"] = False
+            return sample
+
+        def unreliable_cloud():
+            nonlocal first
+            if runner.restore_attempts:
+                if not first:
+                    raise TimeoutError("private secret")
+                first = False
+            return cloud()
+
+        runner.local_probe, runner.cloud_probe = recovering_local, unreliable_cloud
+        report = runner.run("wan-disconnect", recovery_seconds=15)
+        self.assertFalse(report["restoration"]["verified"])
+        self.assertEqual(report["status"], "failed")
+        self.assertNotIn("private secret", json.dumps(report))
 
     def test_ambiguous_injection_timeout_still_restores(self):
         runner = FakeRunner()
@@ -335,6 +427,15 @@ class FaultTests(unittest.TestCase):
         self.assertEqual(report["status"], "inconclusive")
         self.assertEqual(runner.inject_count, 0)
 
+    def test_guangzhou_baseline_must_observe_the_same_boot(self):
+        runner = FakeRunner(cloud=True)
+        remote = runner.cloud_probe()
+        remote["data"]["boot_id"] = "f" * 32
+        runner.cloud_probe = mock.Mock(return_value=remote)
+        report = runner.run("wan-disconnect")
+        self.assertEqual(report["status"], "inconclusive")
+        self.assertEqual(runner.inject_count, 0)
+
     def test_wrong_guangzhou_source_does_not_prove_wan_failure(self):
         runner = FakeRunner(cloud=True)
         runner.cloud_fault_wrong_source = True
@@ -374,12 +475,14 @@ class FaultTests(unittest.TestCase):
 
     def test_probe_fits_console_and_binds_source_without_proxy(self):
         # This is a local loopback HTTP server, never the actual lab endpoint.
+        data = FakeRunner().sample("127.0.0.1")["data"]
+
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({"device_id": "cabinet-01", "seq": 9, "private_field": "omitted"}).encode())
+                self.wfile.write(json.dumps({**data, "private_field": "omitted"}).encode())
 
             def log_message(self, *args):
                 pass
@@ -396,7 +499,8 @@ class FaultTests(unittest.TestCase):
             value = faults.extract_json(output.getvalue(), "WH_TEST_")
             self.assertEqual(value["source_ip"], "127.0.0.1")
             self.assertEqual(value["status"], 200)
-            self.assertEqual(value["data"]["seq"], 9)
+            self.assertIsNotNone(faults.sample_position(value, data["boot_id"], "127.0.0.1"))
+            self.assertIn("instance_id", value["data"])
             self.assertNotIn("private_field", value["data"])
         finally:
             server.shutdown()

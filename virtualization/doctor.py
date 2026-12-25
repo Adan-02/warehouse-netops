@@ -1,8 +1,4 @@
-"""Read-only local prerequisites and image/VM integrity inspection.
-
-No network settings, credentials, guests or cloud services are changed. This
-reports installation readiness, not a fresh business access-matrix acceptance.
-"""
+"""Check local prerequisites, images and VMware files."""
 from __future__ import annotations
 
 import argparse

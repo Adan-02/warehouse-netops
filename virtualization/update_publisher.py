@@ -1,4 +1,4 @@
-"""Update only the owned IoT simulator through COM1, preserving credentials."""
+"""Update the IoT simulator through COM1, preserving credentials."""
 import base64
 from datetime import datetime,timezone
 import hashlib
@@ -25,6 +25,9 @@ def main(argv=None):
         return result['output']
     try:
         checked('test "$(hostname)" = warehouse-iot && test -f /etc/warehouse/device.env && test -f '+TARGET)
+        # The new simulator requires explicit demo authorization. Do not interrupt
+        # a legacy service or edit its credentials if it lacks this declaration.
+        checked("sudo -n grep -qx 'DEMO_MODE=true' /etc/warehouse/device.env")
         encoded=base64.b64encode(data).decode()
         for offset in range(0,len(encoded),1400):
             checked('printf %s '+shlex.quote(encoded[offset:offset+1400])+(' > ' if offset==0 else ' >> ')+temporary+'.b64')
@@ -35,7 +38,7 @@ def main(argv=None):
         checked('sudo -n systemctl stop warehouse-sensor-sim && sudo -n install -m 0644 '+temporary+' '+TARGET+' && sudo -n systemctl start warehouse-sensor-sim',45)
         checked('systemctl is-active --quiet warehouse-sensor-sim')
         proof={'observed_at':datetime.now(timezone.utc).isoformat(),'updated':True,'sha256':digest,
-            'previous':previous,'credentials_changed':False,'scope':'IoT simulator only; no network or cloud mutation'}
+            'previous':previous,'credentials_changed':False,'scope':'IoT simulator'}
         (PROJECT/'evidence/publisher-update.local.json').write_text(json.dumps(proof,indent=2),encoding='utf-8')
         print(json.dumps({'updated':True,'sha256':digest}))
     except BaseException:

@@ -1,8 +1,7 @@
-"""Prepare/deploy only the independent Guangzhou WireGuard endpoint.
+"""Prepare or deploy the Guangzhou WireGuard endpoint.
 
 Default invocation prepares private artifacts and performs a read-only audit.
-The --install path additionally requires a real, passing local network matrix.
-No US address, credential or connection is used by this module.
+The --install path additionally requires a passing local network matrix.
 """
 from __future__ import annotations
 
@@ -160,7 +159,7 @@ def install(client, bundle, state):
     target = shlex.quote(state['remote_bundle'])
     prefix = 'sudo -n sh '+target+'/install.sh '
     report = {'observed_at': datetime.now(timezone.utc).isoformat(),
-              'scope': 'Guangzhou independent WireGuard endpoint only', 'us_accessed': False,
+              'scope': 'Guangzhou WireGuard endpoint', 'us_accessed': False,
               'interface': 'wg-warehouse', 'udp_port': 51830, 'bundle_id': state['bundle_id'],
               'cloud_security_group_changed': False, 'preflight_passed': False,
               'installed': False, 'rollback_attempted': False}
@@ -222,7 +221,7 @@ def main(argv=None):
             observed = audit(client)
             if observed != original:
                 raise RuntimeError('Guangzhou protected baseline differs; no changes made')
-            print('Private WireGuard key pairs and bundle prepared. Guangzhou read-only audit matches baseline. No cloud changes made.')
+            print('Private WireGuard key pairs and bundle prepared. Guangzhou read-only audit matches baseline.')
     finally:
         client.close()
 
